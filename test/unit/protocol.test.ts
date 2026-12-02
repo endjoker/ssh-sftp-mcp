@@ -1,0 +1,155 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+
+const ENTRY = fileURLToPath(new URL('../../src/index.js', import.meta.url));
+
+const EXPECTED_TOOLS = [
+  'ssh_connect',
+  'ssh_exec',
+  'ssh_exec_start',
+  'ssh_task_poll',
+  'ssh_task_cancel',
+  'ssh_connection_list',
+  'ssh_disconnect',
+  'sftp_list',
+  'sftp_stat',
+  'sftp_download',
+  'sftp_upload',
+  'sftp_download_start',
+  'sftp_upload_start',
+  'sftp_transfer_status',
+  'sftp_transfer_cancel',
+  'sftp_transfer_list',
+  'diagnostics_recent',
+];
+
+function createTransport(): StdioClientTransport {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === 'string') env[key] = value;
+  }
+  env['SSH_MCP_LOG_LEVEL'] = 'silent';
+  return new StdioClientTransport({
+    command: process.execPath,
+    args: [ENTRY],
+    env,
+    stderr: 'pipe',
+  });
+}
+
+test('MCP stdio 端到端：初始化、工具发现与无副作用调用', async () => {
+  const client = new Client({ name: 'ssh-sftp-mcp-test', version: '1.0.0' });
+  await client.connect(createTransport());
+
+  try {
+    const serverVersion = client.getServerVersion();
+    assert.equal(serverVersion?.name, 'ssh-sftp-mcp');
+
+    const tools = await client.listTools();
+    const names = tools.tools.map((tool) => tool.name).sort();
+    assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
+
+    for (const tool of tools.tools) {
+      assert.ok(tool.description && tool.description.length > 20, `${tool.name} 缺少说明`);
+    }
+
+    const list = await client.callTool({ name: 'ssh_connection_list', arguments: {} });
+    assert.equal(list.isError, undefined);
+    const structured = list.structuredContent as { count: number; connections: unknown[] };
+    assert.equal(structured.count, 0);
+    assert.deepEqual(structured.connections, []);
+
+    const notFound = await client.callTool({
+      name: 'ssh_exec',
+      arguments: { connectionId: 'c_does_not_exist', command: 'uptime' },
+    });
+    assert.equal(notFound.isError, true);
+    const text = (notFound.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
+    assert.match(text, /CONNECTION_NOT_FOUND/);
+
+    const badHost = await client.callTool({
+      name: 'ssh_connect',
+      arguments: { host: 'bad host', username: 'ops', auth: { type: 'agent' } },
+    });
+    assert.equal(badHost.isError, true);
+    const badText = (badHost.content as Array<{ type: string; text: string }>)[0]?.text ?? '';
+    assert.match(badText, /INVALID_ARGUMENT/);
+
+    const unknownTask = await client.callTool({
+      name: 'ssh_task_poll',
+      arguments: { taskId: 't_missing' },
+    });
+    assert.equal(unknownTask.isError, true);
+  } finally {
+    await client.close();
+  }
+});
+
+test('原始 JSON-RPC：协议版本协商与 stdout 纯净性', async () => {
+  const child = spawn(process.execPath, [ENTRY], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    // 故意打开 debug 日志：日志必须只出现在 stderr，不能污染 stdout 的 JSON-RPC。
+    env: { ...process.env, SSH_MCP_LOG_LEVEL: 'debug' },
+  });
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+
+  const messages: Array<Record<string, unknown>> = [];
+  let buffer = '';
+  child.stdout.on('data', (chunk: string) => {
+    buffer += chunk;
+    let index = buffer.indexOf('\n');
+    while (index >= 0) {
+      const line = buffer.slice(0, index).trim();
+      buffer = buffer.slice(index + 1);
+      if (line !== '') {
+        // 只要 stdout 出现非 JSON 文本，这里就会抛错——即验证协议通道纯净。
+        messages.push(JSON.parse(line) as Record<string, unknown>);
+      }
+      index = buffer.indexOf('\n');
+    }
+  });
+
+  const waitFor = async (id: number): Promise<Record<string, unknown>> => {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const found = messages.find((message) => message['id'] === id);
+      if (found) return found;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`等待 id=${id} 的响应超时`);
+  };
+
+  try {
+    child.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'raw-test', version: '1.0.0' },
+        },
+      })}\n`,
+    );
+
+    const init = await waitFor(1);
+    const result = init['result'] as { protocolVersion?: string; serverInfo?: { name?: string } };
+    assert.equal(result.protocolVersion, '2025-11-25');
+    assert.equal(result.serverInfo?.name, 'ssh-sftp-mcp');
+
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`);
+
+    const listed = await waitFor(2);
+    const tools = (listed['result'] as { tools?: Array<{ name: string }> }).tools ?? [];
+    assert.equal(tools.length, EXPECTED_TOOLS.length);
+  } finally {
+    child.kill();
+  }
+});

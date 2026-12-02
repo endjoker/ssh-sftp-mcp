@@ -1,0 +1,52 @@
+{
+  "name": "ssh-sftp-mcp",
+  "version": "0.1.0",
+  "description": "Standalone SSH/SFTP MCP server (stdio)",
+  "license": "MIT",
+  "private": false,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "ssh-sftp-mcp": "dist/src/index.js"
+  },
+  "files": [
+    "dist/src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/index.js",
+    "test": "npm run build && node --test \"dist/test/unit/*.test.js\"",
+    "test:integration": "npm run build && node --test \"dist/test/integration/*.test.js\"",
+    "test:all": "npm run build && node --test \"dist/test/unit/*.test.js\" \"dist/test/integration/*.test.js\"",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
+    "ssh2": "1.17.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "@types/ssh2": "^1.15.6",
+    "typescript": "^5.9.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/endjoker/ssh-sftp-mcp.git"
+  },
+  "homepage": "https://github.com/endjoker/ssh-sftp-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/endjoker/ssh-sftp-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "ssh",
+    "sftp",
+    "model-context-protocol",
+    "stdio"
+  ]
+}
