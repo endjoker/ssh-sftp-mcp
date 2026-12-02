@@ -48,12 +48,12 @@ function fail(error: unknown) {
 const authSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('keyPath'),
-    keyPath: z.string().min(1).describe('本机私钥文件路径；服务进程的 OS 账号必须可读'),
+    keyPath: z.string().min(1).describe('Path to the private key file on this machine; the server OS account must be able to read it'),
     passphraseEnv: z
       .string()
       .min(1)
       .optional()
-      .describe('私钥口令所在的本机环境变量名（不接受明文口令）'),
+      .describe('Name of the environment variable that holds the key passphrase (plaintext passphrases are not accepted)'),
   }),
   z.object({
     type: z.literal('agent'),
@@ -63,7 +63,7 @@ const authSchema = z.discriminatedUnion('type', [
     passwordEnv: z
       .string()
       .min(1)
-      .describe('密码所在的本机环境变量名，必须以服务配置的 SSH_MCP_PASSWORD_ENV_PREFIX 开头'),
+      .describe('Name of the environment variable that holds the password; must start with the configured SSH_MCP_PASSWORD_ENV_PREFIX'),
   }),
 ]);
 
@@ -91,10 +91,10 @@ const connectOutputSchema = z.object({
 });
 
 const outputFormat = z.enum(['text', 'structured', 'both']).default('text')
-  .describe('text 将正文放在文本，structured 将正文放在结构化结果，both 兼容旧格式');
+  .describe('text puts content in text, structured puts it in structuredContent, both keeps the legacy shape');
 
 const remotePathStyle = z.enum(['posix', 'windows']).default('posix')
-  .describe('远端是 Windows OpenSSH 时可选择 windows，接受完整盘符路径或普通相对路径');
+  .describe('Use windows when the remote is Windows OpenSSH; accepts a full drive path or a plain relative path');
 
 const execOutputSchema = z.object({
   stdout: z.string().optional(),
@@ -214,8 +214,8 @@ type TransferStatus = z.infer<typeof transferStatusSchema>;
 
 function formatTransfer(status: TransferStatus): string {
   const header = [status.transferId, status.direction, status.state, '(' + status.phase + ')'].join(' ');
-  const progress = status.bytesTransferred + '/' + (status.totalBytes ?? '?') + ' B，回读 ' + status.bytesVerified +
-    ' B，目标 ' + status.targetState + '，临时文件清理确认 ' + status.tempCleaned;
+  const progress = status.bytesTransferred + '/' + (status.totalBytes ?? '?') + ' B, read back ' + status.bytesVerified +
+    ' B, target ' + status.targetState + '; temp cleaned ' + status.tempCleaned;
   return [header, progress, status.error ? status.error.code + ': ' + status.error.message : '',
     status.error?.hint ?? ''].filter(Boolean).join('\n');
 }
@@ -248,14 +248,14 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'ssh_connect',
     {
-      title: '建立 SSH 连接',
+      title: 'Connect via SSH',
       description:
-        '按调用参数连接任意主机（不设应用层主机白名单）并返回 connectionId，后续 exec/SFTP 复用同一 SSH 会话。' +
-        '认证只支持私钥路径、SSH Agent 或本机环境变量中的密码；密码值不会出现在工具参数里。' +
-        '主机密钥必须已存在于 known_hosts，未知或变更的密钥一律拒绝连接（不会自动信任首次连接）。' +
-        '该工具使服务进程能够连接其网络层可达的任意地址（含 localhost、内网），网络范围由运行环境的防火墙约束。',
+        'Connects to any host supplied by the caller (no application-level allowlist) and returns a connectionId; later exec/SFTP calls reuse the same SSH session. ' +
+        'Auth supports a private key path, SSH Agent, or a password held in a local environment variable; passwords never appear in tool arguments. ' +
+        'The host key must already exist in known_hosts; unknown or changed keys are always rejected (first-use keys are never trusted automatically). ' +
+        'This tool lets the server process connect to any address reachable on the network (including localhost and private networks); the actual scope is bounded by the host firewall. ',
       inputSchema: {
-        host: z.string().min(1).describe('目标主机名、IPv4 或 IPv6（IPv6 可用 [::1] 形式）'),
+        host: z.string().min(1).describe('Target hostname, IPv4, or IPv6 (IPv6 may be written as [::1])'),
         port: z.number().int().min(1).max(65535).default(22),
         username: z.string().min(1).max(128),
         auth: authSchema,
@@ -291,7 +291,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         };
         return ok(
           payload,
-          `已连接 ${info.host}:${info.port}（${info.authType}），connectionId=${info.connectionId}，指纹 ${info.serverFingerprint}。`,
+          `Connected to ${info.host}:${info.port} via ${info.authType}; connectionId=${info.connectionId}, fingerprint ${info.serverFingerprint}.`,
         );
       } catch (error) {
         logger.warn('tool.ssh_connect.failed', { code: toToolError(error).code });
@@ -303,14 +303,14 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'ssh_exec',
     {
-      title: '执行短时远程命令',
+      title: 'Run a short remote command',
       description:
-        '在已建立连接的远端执行非交互命令（不分配 PTY、不接受 stdin），返回 stdout/stderr/退出码。' +
-        '命令拥有该 SSH 账号的全部 shell 权限，可在远端产生任意副作用；服务不做命令关键字拦截。' +
-        '输出有字节上限，超时或截断都会显式标记。需要长时间运行时请改用 ssh_exec_start。',
+        'Runs a non-interactive command on the remote host (no PTY, no stdin) and returns stdout/stderr/exit code. ' +
+        'The command has the full shell privileges of that SSH account and may cause any remote side effect; the server does not block commands by keyword. ' +
+        'Output is byte-capped; timeouts and truncation are reported explicitly. Use ssh_exec_start for long-running work.',
       inputSchema: {
         connectionId: z.string().min(1),
-        command: z.string().min(1).max(100000).describe('原样传给远端 shell 的命令文本'),
+        command: z.string().min(1).max(100000).describe('Command text passed verbatim to the remote shell'),
         timeoutMs: z.number().int().min(1000).optional(),
         outputFormat,
       },
@@ -354,11 +354,11 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'ssh_exec_start',
     {
-      title: '启动长任务',
+      title: 'Start a long-running command',
       description:
-        '启动一个长时非交互远程命令，立即返回 taskId；随后用 ssh_task_poll 增量取回输出，用 ssh_task_cancel 请求停止。' +
-        '任务状态与输出缓存只保存在当前服务进程内存中，服务重启或连接断开后无法确认远端状态（会标记 unknown_after_disconnect），且绝不自动重放命令。' +
-        '取消只关闭本服务持有的 SSH 通道，不保证远端进程或子孙进程已终止。',
+        'Starts a long-running non-interactive remote command and returns a taskId immediately; poll output increments with ssh_task_poll and stop it with ssh_task_cancel. ' +
+        'Task state and output buffers live only in this server process; after a restart or disconnect the remote state cannot be confirmed (marked unknown_after_disconnect), and commands are never replayed automatically. ' +
+        'Cancel only closes the SSH channel owned by this server; it does not guarantee that the remote process or its children have terminated.',
       inputSchema: {
         connectionId: z.string().min(1),
         command: z.string().min(1).max(100000),
@@ -393,7 +393,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
             state: task.state,
             startedAt: task.startedAt,
           },
-          `任务已启动：taskId=${task.taskId} state=${task.state}`,
+          `Task started: taskId=${task.taskId} state=${task.state}`,
         );
       } catch (error) {
         return fail(error);
@@ -404,16 +404,16 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'ssh_task_poll',
     {
-      title: '轮询长任务',
+      title: 'Poll a long-running task',
       description:
-        '查询任务状态并使用独立字节偏移增量读取 stdout/stderr。无新输出时立即返回 running，不会阻塞。' +
-        '分别传入 stdoutAfterOffset / stderrAfterOffset，并使用各自返回的 nextOffset；缓冲回收缺口在对应流的 droppedBeforeOffset 中报告。',
+        'Returns task state and reads stdout/stderr increments from independent byte offsets. Returns running immediately when there is no new output; it never blocks. ' +
+        'Pass stdoutAfterOffset / stderrAfterOffset and use the returned nextOffset of each stream; gaps from buffer recycling are reported in the droppedBeforeOffset of that stream.',
       inputSchema: {
         taskId: z.string().min(1),
-        stdoutAfterOffset: z.number().int().min(0).default(0).describe('stdout 上次返回的 nextOffset；首次传 0'),
-        stderrAfterOffset: z.number().int().min(0).default(0).describe('stderr 上次返回的 nextOffset；首次传 0'),
+        stdoutAfterOffset: z.number().int().min(0).default(0).describe('stdout nextOffset from the previous poll; use 0 on the first call'),
+        stderrAfterOffset: z.number().int().min(0).default(0).describe('stderr nextOffset from the previous poll; use 0 on the first call'),
         outputFormat,
-        maxBytes: z.number().int().min(256).max(1048576).default(65536).describe('本次每条流最多返回的字节数'),
+        maxBytes: z.number().int().min(256).max(1048576).default(65536).describe('Maximum bytes returned per stream in this call'),
       },
       outputSchema: pollOutputSchema,
       annotations: {
@@ -446,10 +446,10 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'ssh_task_cancel',
     {
-      title: '请求取消长任务',
+      title: 'Cancel a long-running task',
       description:
-        '请求关闭该任务持有的 SSH exec channel。返回 channelCloseConfirmed 表示是否观察到通道关闭或远端退出状态；' +
-        '这只能说明本次请求已被服务端/远端响应，不能据此断定远端命令或子孙进程已经终止。',
+        'Requests closing the SSH exec channel owned by this task. channelCloseConfirmed reports whether a channel close or a remote exit status was observed; ' +
+        'that only means the request was acknowledged by the server or remote side, and does not prove the remote command or its children have terminated.',
       inputSchema: { taskId: z.string().min(1) },
       outputSchema: cancelOutputSchema,
       annotations: {
@@ -476,8 +476,8 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'ssh_connection_list',
     {
-      title: '列出当前连接',
-      description: '列出本服务进程当前持有的 SSH 连接元数据（不含私钥、密码或完整命令历史）。',
+      title: 'List SSH connections',
+      description: 'Lists metadata for SSH connections held by this server process (no private keys, passwords, or full command history).',
       inputSchema: {},
       outputSchema: z.object({ connections: z.array(connectionInfoSchema), count: z.number().int() }),
       annotations: {
@@ -496,7 +496,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
       );
       return ok(
         { connections, count: connections.length },
-        lines.length === 0 ? '当前没有连接' : [...lines, `共 ${connections.length} 个连接`].join('\n'),
+        lines.length === 0 ? 'No active connections' : [...lines, `${connections.length} connection(s)`].join('\n'),
       );
     },
   );
@@ -504,10 +504,10 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'ssh_disconnect',
     {
-      title: '关闭 SSH 连接',
+      title: 'Close an SSH connection',
       description:
-        '关闭指定连接及其 SFTP/exec 通道，并释放相关任务缓存。幂等：已关闭或不存在的连接返回 closed=false。' +
-        '该连接上未完成的长任务会变为失败或 unknown_after_disconnect。',
+        'Closes the connection and its SFTP/exec channels and releases related task buffers. Idempotent: an already closed or unknown connection returns closed=false. ' +
+        'Unfinished tasks on that connection end up as failed or unknown_after_disconnect.',
       inputSchema: { connectionId: z.string().min(1) },
       outputSchema: z.object({
         connectionId: z.string(),
@@ -533,7 +533,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
             alreadyClosed: result.alreadyClosed,
             affectedTasks: activeBefore,
           },
-          result.closed ? '连接已关闭' : '连接不存在或此前已关闭',
+          result.closed ? 'Connection closed' : 'Connection not found or already closed',
         );
       } catch (error) {
         return fail(error);
@@ -544,10 +544,10 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'sftp_list',
     {
-      title: '列出远端目录',
+      title: 'List a remote directory',
       description:
-        '按名称排序列出远端目录条目，返回名称、类型、大小、修改时间与权限字符串；不返回文件内容。' +
-        '大目录通过 nextCursor 分页；游标仅在本进程内有效，且不保证目录并发变化时的快照一致性。',
+        'Lists remote directory entries sorted by name, with name, type, size, mtime and permission string; file contents are never returned. ' +
+        'Large directories are paged with nextCursor; cursors are valid only in this process and are not a consistent snapshot under concurrent changes.',
       inputSchema: {
         connectionId: z.string().min(1),
         remotePath: z.string().min(1),
@@ -570,8 +570,8 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           (entry) => `${entry.type === 'directory' ? 'd' : entry.type === 'symlink' ? 'l' : '-'} ${entry.mode} ${String(entry.size).padStart(12)} ${entry.mtime ?? '-'} ${entry.name}`,
         );
         const footer =
-          `${result.remotePath}：本页 ${result.entries.length} 项，共 ${result.totalEntries} 项` +
-          `${result.nextCursor ? `；还有下一页，cursor=${result.nextCursor}` : ''}`;
+          `${result.remotePath}: ${result.entries.length} entries on this page, ${result.totalEntries} total` +
+          `${result.nextCursor ? `; more pages available, cursor=${result.nextCursor}` : ''}`;
         return ok({ ...result }, [...lines, footer].join('\n'));
       } catch (error) {
         return fail(error);
@@ -582,9 +582,9 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'sftp_stat',
     {
-      title: '查看远端文件信息',
+      title: 'Stat a remote path',
       description:
-        '读取远端文件/目录元数据。默认 lstat 不跟随符号链接；可选 followSymlink=true 读取链接目标。不读取文件内容。',
+        'Reads remote file/directory metadata. Defaults to lstat without following symlinks; set followSymlink=true to read the link target. File contents are never read.',
       inputSchema: {
         connectionId: z.string().min(1),
         remotePath: z.string().min(1),
@@ -625,13 +625,13 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     remotePathStyle,
     localPath: z.string().min(1),
     overwrite: z.boolean().default(false),
-    verifyAfterWrite: z.boolean().default(false).describe('回读比对 SHA-256，有额外磁盘或网络 I/O'),
-    expectedSha256: z.string().regex(/^[\da-fA-F]{64}$/).optional().describe('单遍核对已知 SHA-256'),
+    verifyAfterWrite: z.boolean().default(false).describe('Read back and verify SHA-256; adds extra disk or network I/O'),
+    expectedSha256: z.string().regex(/^[\da-fA-F]{64}$/).optional().describe('Verify a known SHA-256 in a single pass'),
   };
   const uploadInput = {
     ...transferInput,
     allowNonAtomicNoOverwrite: z.boolean().default(false)
-      .describe('显式用 SFTP 排他创建直接写入目标，失败或取消可能留下部分文件'),
+      .describe('Opt in to exclusive-create writes directly to the target; a failure or cancel may leave a partial file'),
   };
   const transferAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
   const readAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -643,7 +643,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   const sync = async (direction: Direction, args: TransferParams, requestSignal: AbortSignal) => {
     try {
       const result = await start(direction, args, requestSignal).completion;
-      return ok({ ...result }, `传输完成 ${result.bytes} B，sha256=${result.sha256}，atomicPublish=${result.atomicPublish}`);
+      return ok({ ...result }, `Transfer complete: ${result.bytes} B, sha256=${result.sha256}, atomicPublish=${result.atomicPublish}`);
     } catch (error) {
       return fail(error);
     }
@@ -657,11 +657,11 @@ export function buildServer(deps: ServerDeps): BuiltServer {
       return fail(error);
     }
   };
-  const uploadDescription = '上传服务进程账号可读的本机文件。默认通过远端硬链接原子发布且禁止覆盖。' +
-    'allowNonAtomicNoOverwrite=true 用排他创建直接写目标，失败时可能留下部分文件。';
-  const downloadDescription = '下载到服务进程账号可写的本机路径。默认原子发布，目标已存在则拒绝。';
-  const syncDescription = ' 此调用等待传输完成。耗时较长时请使用对应的 *_start 工具。';
-  const asyncDescription = ' 立即返回 transferId，使用 sftp_transfer_status 查询进度和最终结果。';
+  const uploadDescription = 'Uploads a local file readable by the server account. Publishes atomically via a remote hardlink and refuses to overwrite by default. ' +
+    'allowNonAtomicNoOverwrite=true writes the target directly with exclusive create and may leave a partial file on failure.';
+  const downloadDescription = 'Downloads to a local path writable by the server account. Publishes atomically and refuses to overwrite by default.';
+  const syncDescription = ' This call waits for the transfer to finish. Use the matching *_start tool for long transfers.';
+  const asyncDescription = ' Returns a transferId immediately; query progress and the final result with sftp_transfer_status.';
 
   server.registerTool('sftp_download', {
     description: downloadDescription + syncDescription,
@@ -684,7 +684,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   }, (args, extra) => background('upload', args, extra.signal));
 
   server.registerTool('sftp_transfer_status', {
-    description: '查询传输状态、已处理字节、校验字节与最终结果。发布应答丢失时 targetState=unknown，先检查目标再决定是否重试。',
+    description: 'Returns transfer state, bytes processed, bytes verified and the final result. If the publish acknowledgement was lost, targetState=unknown - check the target before retrying.',
     inputSchema: { transferId: z.string().min(1) }, outputSchema: transferStatusSchema, annotations: readAnnotations,
   }, ({ transferId }) => {
     try {
@@ -695,27 +695,27 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   });
 
   server.registerTool('sftp_transfer_cancel', {
-    description: '取消进行中的传输，继续查询直至清理完成。文件正在发布时无法保证撤销，请查询最终状态。',
+    description: 'Cancels an in-flight transfer; keep polling until cleanup finishes. Once publishing has started the cancel cannot be guaranteed, so check the final state.',
     inputSchema: { transferId: z.string().min(1) }, outputSchema: transferStatusSchema,
     annotations: { ...transferAnnotations, idempotentHint: true },
   }, ({ transferId }) => {
     try {
       const status = transfers.cancel(transferId);
-      const note = status.phase === 'publishing' && status.state === 'running' ? '\n正在发布，请继续查询最终状态。' : '';
+      const note = status.phase === 'publishing' && status.state === 'running' ? '\nPublishing already started; keep polling for the final state.' : '';
       return ok(status, formatTransfer(status) + note);
     } catch (error) { return fail(error); }
   });
 
   server.registerTool('sftp_transfer_list', {
-    description: '列出当前与近期传输，包含仍在运行的旧版同步调用及其 transferId。',
+    description: 'Lists current and recent transfers, including in-flight legacy synchronous calls and their transferId.',
     inputSchema: {}, outputSchema: z.object({ transfers: z.array(transferStatusSchema) }), annotations: readAnnotations,
   }, () => {
     const list = transfers.list();
-    return ok({ transfers: list }, list.map(formatTransfer).join('\n') || '当前没有传输记录');
+    return ok({ transfers: list }, list.map(formatTransfer).join('\n') || 'No transfers recorded');
   });
 
   server.registerTool('diagnostics_recent', {
-    description: '查看本进程近期脱敏诊断事件，可按 transferId 筛选。',
+    description: 'Shows recent redacted diagnostic events in this process, optionally filtered by transferId.',
     inputSchema: { transferId: z.string().min(1).optional(), limit: z.number().int().min(1).max(100).default(25) },
     outputSchema: z.object({ events: z.array(z.object({ seq: z.number(), ts: z.string(),
       level: z.string(), event: z.string(), fields: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
@@ -723,7 +723,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     annotations: readAnnotations,
   }, ({ transferId, limit }) => {
     const events = diagnostics.recent(limit, transferId);
-    return ok({ events }, events.map((event) => JSON.stringify(event)).join('\n') || '当前没有匹配的诊断事件');
+    return ok({ events }, events.map((event) => JSON.stringify(event)).join('\n') || 'No matching diagnostic events');
   });
 
   let shuttingDown: Promise<void> | undefined;
