@@ -47,6 +47,7 @@ export interface TaskPollResult extends TaskSummary {
     nextOffset: number;
     droppedBeforeOffset: number;
     truncatedInSlice: boolean;
+    eof: boolean;
   };
   stderr: {
     text: string;
@@ -54,6 +55,7 @@ export interface TaskPollResult extends TaskSummary {
     nextOffset: number;
     droppedBeforeOffset: number;
     truncatedInSlice: boolean;
+    eof: boolean;
   };
   buffer: {
     stdout: { endOffset: number; startOffset: number };
@@ -294,10 +296,11 @@ export class TaskManager {
     const task = this.get(taskId);
     const stdout = task.stdout.slice(stdoutAfterOffset, maxBytes);
     const stderr = task.stderr.slice(stderrAfterOffset, maxBytes);
+    const finished = FINISHED_STATES.has(task.state);
     return {
       ...this.summary(task),
-      stdout,
-      stderr,
+      stdout: { ...stdout, eof: finished && stdout.nextOffset >= task.stdout.endOffset },
+      stderr: { ...stderr, eof: finished && stderr.nextOffset >= task.stderr.endOffset },
       buffer: {
         stdout: { endOffset: task.stdout.endOffset, startOffset: task.stdout.startOffset },
         stderr: { endOffset: task.stderr.endOffset, startOffset: task.stderr.startOffset },

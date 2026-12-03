@@ -100,6 +100,7 @@ export interface ExecResult {
   truncated: boolean;
   stdoutBytes: number;
   stderrBytes: number;
+  outcome: 'succeeded' | 'failed' | 'timed_out' | 'unknown';
 }
 
 interface CaptureState {
@@ -117,6 +118,7 @@ export async function execCommand(
   timeoutMs: number,
   maxOutputBytes: number,
   logger: Logger,
+  options: { retry?: 'never' | 'before-dispatch' | 'idempotent-once' } = {},
 ): Promise<ExecResult> {
   if (typeof command !== 'string' || command.trim() === '') {
     throw new AppError('INVALID_ARGUMENT', 'command 不能为空');
@@ -126,7 +128,20 @@ export async function execCommand(
   }
 
   const startedAt = Date.now();
-  const handle = await openExecChannel(manager, connectionId, command, 'ssh_exec');
+  const retry = options.retry ?? 'before-dispatch';
+  let handle: ExecChannelHandle;
+  try {
+    handle = await openExecChannel(manager, connectionId, command, 'ssh_exec');
+  } catch (error) {
+    if (retry === 'never') throw error;
+    logger.warn('ssh.connection.retry', {
+      connection: connectionId.slice(0, 10),
+      attempt: 1,
+      phase: 'opening_channel',
+      code: error instanceof AppError ? error.code : 'UNKNOWN',
+    });
+    handle = await openExecChannel(manager, connectionId, command, 'ssh_exec');
+  }
   const { channel, release } = handle;
 
   const state: CaptureState = {
@@ -204,6 +219,18 @@ export async function execCommand(
 
   release();
   const exit = handle.exited();
+  const confirmed = exit.code !== null || exit.signal !== null;
+  const outcome: ExecResult['outcome'] = timedOut
+    ? 'timed_out'
+    : confirmed
+      ? exit.code === 0 ? 'succeeded' : 'failed'
+      : 'unknown';
+  if (outcome === 'unknown') {
+    logger.warn('ssh.exec.result_unknown', {
+      connection: connectionId.slice(0, 10),
+      bytesTransferred: state.stdoutBytes + state.stderrBytes,
+    });
+  }
 
   return {
     stdout: state.stdoutChunks.join(''),
@@ -215,5 +242,6 @@ export async function execCommand(
     truncated: state.truncated,
     stdoutBytes: state.stdoutBytes,
     stderrBytes: state.stderrBytes,
+    outcome,
   };
 }

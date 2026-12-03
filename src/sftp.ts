@@ -73,6 +73,21 @@ export interface StatResult {
   linkTarget?: string;
 }
 
+export interface ReadTextResult {
+  remotePath: string;
+  mode: 'tail' | 'range';
+  encoding: 'utf8';
+  content: string;
+  startOffset: number;
+  nextOffset: number;
+  fileSize: number;
+  snapshotSize: number | null;
+  eof: boolean;
+  truncated: boolean;
+  mtime: string | null;
+  note?: string;
+}
+
 export interface TransferResult {
   localPath: string;
   remotePath: string;
@@ -309,9 +324,10 @@ function hashingTransform(hasher: crypto.Hash): Transform {
  * （64 KiB 一次要 ~1s），而同样的显式 read 循环能到 ~0.4 MiB/s，相差 8 倍。
  * 这里按 256 KiB 分块、严格单请求在途，兼顾吞吐与内存。
  */
-function createRemoteReadStream(sftp: SFTPWrapper, remotePath: string, chunkSize = 256 * 1024): Readable {
+function createRemoteReadStream(sftp: SFTPWrapper, remotePath: string, start = 0, end = Infinity): Readable {
+  const chunkSize = 256 * 1024;
   let handle: Buffer | undefined;
-  let position = 0;
+  let position = start;
   let opening = false;
   let reading = false;
   let finished = false;
@@ -320,7 +336,8 @@ function createRemoteReadStream(sftp: SFTPWrapper, remotePath: string, chunkSize
     highWaterMark: chunkSize,
     read(this: Readable, size: number): void {
       if (finished || reading) return;
-      const want = Math.min(chunkSize, Math.max(64 * 1024, size || chunkSize));
+      const want = Math.min(end - position, chunkSize, Math.max(64 * 1024, size || chunkSize));
+      if (want <= 0) { finished = true; this.push(null); return; }
       const stream = this;
 
       const doRead = (): void => {
@@ -406,6 +423,50 @@ async function pipeWithSignal(
   await pipeline(streams, { signal });
 }
 
+async function readIntoHash(source: Readable, hash: crypto.Hash, signal: AbortSignal): Promise<void> {
+  const sink = new Writable({
+    write(chunk: Buffer, _encoding, callback) { hash.update(chunk); callback(); },
+  });
+  await abortable(pipeline(source, sink, { signal }), signal);
+}
+
+/** Count and hash only writes acknowledged by the destination without interposing a second stream. */
+function checkpointDestination(destination: Writable, acknowledge: (chunk: Buffer) => void): Writable {
+  const originalWrite = destination.write.bind(destination);
+  const patched = destination as any;
+  patched.write = (chunk: Buffer, encodingOrCallback?: BufferEncoding | ((error?: Error | null) => void), callback?: (error?: Error | null) => void) => {
+    const encoding = typeof encodingOrCallback === 'string' ? encodingOrCallback : undefined;
+    const done = typeof encodingOrCallback === 'function' ? encodingOrCallback : callback;
+    const acknowledged = (error?: Error | null) => {
+      if (!error) acknowledge(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      done?.(error);
+    };
+    return originalWrite(chunk, encoding as BufferEncoding, acknowledged);
+  };
+  return destination;
+}
+
+export interface SourceVersion {
+  size: number;
+  mtime: number;
+  localIdentity?: string;
+}
+
+export function localSourceVersion(stats: fs.Stats): SourceVersion {
+  return { size: stats.size, mtime: stats.mtimeMs, localIdentity: [stats.dev, stats.ino, stats.ctimeMs].join(':') };
+}
+
+function assertSourceVersion(expected: SourceVersion, actual: SourceVersion): void {
+  if (expected.size !== actual.size || expected.mtime !== actual.mtime || expected.localIdentity !== actual.localIdentity) {
+    throw new AppError('SOURCE_CHANGED', 'Source changed since the batch preview. Create a new preview before retrying.');
+  }
+}
+
+export interface TransferCheckpoint {
+  partial?: { path: string; bytes: number; sha256: string };
+  resumedBytes: number;
+}
+
 export interface TransferParams {
   connectionId: string;
   remotePath: string;
@@ -415,6 +476,8 @@ export interface TransferParams {
   verifyAfterWrite: boolean;
   expectedSha256?: string;
   allowNonAtomicNoOverwrite?: boolean;
+  sourceVersion?: SourceVersion;
+  checkpoint?: TransferCheckpoint;
 }
 
 export class SftpService {
@@ -501,6 +564,108 @@ export class SftpService {
     return result;
   }
 
+  /**
+   * 读取远端普通文本文件的有限区间（日志尾/指定范围）。
+   * 只读常规文件，拒绝符号链接；内容只放在结构化结果里，文本块由调用方给短摘要。
+   */
+  async readText(
+    connectionId: string,
+    params: {
+      remotePath: string;
+      style?: 'posix' | 'windows';
+      mode: 'tail' | 'range';
+      offset: number;
+      length: number;
+      expectedSize?: number;
+    },
+  ): Promise<ReadTextResult> {
+    const target = assertRemotePath(params.remotePath, params.style);
+    const { entry, sftp } = await this.manager.getSftp(connectionId);
+    this.manager.touch(entry);
+
+    const stats = await sftpLstat(sftp, target);
+    if (stats.isSymbolicLink()) {
+      throw new AppError('INVALID_ARGUMENT', 'Refusing to read a symbolic link; resolve the path first');
+    }
+    if (!stats.isFile()) {
+      throw new AppError('INVALID_ARGUMENT', 'Only regular files can be read with sftp_read_text');
+    }
+
+    const fileSize = stats.size ?? 0;
+    const mtime = mtimeIso(stats);
+    if (params.expectedSize !== undefined && fileSize < params.expectedSize) {
+      throw new AppError('SOURCE_CHANGED', 'File is smaller than the expected snapshot size', {
+        hint: 'The file was truncated or rotated; take a new tail snapshot instead of joining old and new output.',
+      });
+    }
+
+    const start = params.mode === 'tail'
+      ? Math.max(0, fileSize - params.length)
+      : Math.min(params.offset, fileSize);
+    const wanted = Math.min(params.length, Math.max(0, fileSize - start));
+
+    const raw = await new Promise<Buffer>((resolve, reject) => {
+      sftp.open(target, 'r', (openError, handle) => {
+        if (openError) {
+          reject(new AppError(isSftpNoSuchFile(openError) ? 'FILE_NOT_FOUND' : 'SFTP_UNSUPPORTED',
+            `Cannot open remote file: ${target}`, { cause: openError }));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let position = start;
+        let remaining = wanted;
+        const done = (error?: Error) => {
+          sftp.close(handle, () => {
+            if (error) reject(error);
+            else resolve(Buffer.concat(chunks));
+          });
+        };
+        const step = () => {
+          if (remaining <= 0) {
+            done();
+            return;
+          }
+          const size = Math.min(65536, remaining);
+          const buffer = Buffer.allocUnsafe(size);
+          sftp.read(handle, buffer, 0, size, position, (readError, bytesRead) => {
+            if (readError) {
+              done(readError);
+              return;
+            }
+            if (!bytesRead) {
+              done();
+              return;
+            }
+            chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+            position += bytesRead;
+            remaining -= bytesRead;
+            step();
+          });
+        };
+        step();
+      });
+    });
+
+    const content = raw.toString('utf8');
+    const nextOffset = start + raw.length;
+    return {
+      remotePath: target,
+      mode: params.mode,
+      encoding: 'utf8',
+      content,
+      startOffset: start,
+      nextOffset,
+      fileSize,
+      snapshotSize: params.mode === 'tail' ? fileSize : null,
+      eof: nextOffset >= fileSize,
+      truncated: raw.length < wanted || (params.mode === 'range' && wanted < params.length && nextOffset < fileSize) || nextOffset < fileSize,
+      mtime,
+      ...(params.expectedSize !== undefined && fileSize > params.expectedSize
+        ? { note: 'File grew since the expected snapshot; content after the snapshot may be new.' }
+        : {}),
+    };
+  }
+
   async transfer(
     direction: 'download' | 'upload',
     params: TransferParams,
@@ -512,12 +677,16 @@ export class SftpService {
     const remotePath = assertRemotePath(params.remotePath, params.remotePathStyle);
     const localPath = normalizeLocalPath(params.localPath);
     const upload = direction === 'upload';
+    const checkpoint = params.checkpoint;
+    const previous = checkpoint?.partial;
     const exclusive = upload && params.allowNonAtomicNoOverwrite === true;
     if (exclusive && params.overwrite) {
       throw new AppError('INVALID_ARGUMENT', 'allowNonAtomicNoOverwrite 与 overwrite=true 不能同时启用');
     }
     if (upload) {
-      progress.totalBytes = assertLocalSourceFile(localPath).size;
+      const stats = assertLocalSourceFile(localPath);
+      progress.totalBytes = stats.size;
+      if (params.sourceVersion) assertSourceVersion(params.sourceVersion, localSourceVersion(stats));
     } else {
       assertLocalParentDirectory(localPath);
       assertOverwritableTarget(localPath, params.overwrite);
@@ -528,6 +697,11 @@ export class SftpService {
     sftp.once('close', onClose);
     sftp.on('error', onClose);
     let tempPath: string | undefined;
+    let ownsTemp = false;
+    let acknowledged = 0;
+    let prefixValidated = false;
+    const hasher = crypto.createHash('sha256');
+    let acknowledgedHasher = crypto.createHash('sha256');
     let pendingPipe: Promise<void> | undefined;
     let publish = { atomicPublish: false, overwritten: false };
     let sha256 = '';
@@ -543,31 +717,59 @@ export class SftpService {
         if (existing && !params.overwrite) throw new AppError('FILE_EXISTS', '远端目标已存在且 overwrite=false');
       } else {
         const lstat = await abortable(sftpLstat(sftp, remotePath), signal);
+        if (params.sourceVersion && !lstat.isFile()) throw new AppError('SOURCE_CHANGED', 'Batch source is no longer a regular file');
         const stats = lstat.isSymbolicLink() ? await abortable(sftpStat(sftp, remotePath), signal) : lstat;
         if (stats.isDirectory()) throw new AppError('INVALID_ARGUMENT', '远端路径是目录，不能下载为文件');
         if (!stats.isFile()) throw new AppError('SFTP_UNSUPPORTED', '远端路径不是常规文件');
+        if (params.sourceVersion) assertSourceVersion(params.sourceVersion, { size: stats.size, mtime: stats.mtime });
         progress.totalBytes = Number.isSafeInteger(stats.size) && stats.size >= 0 ? stats.size : null;
       }
 
       signal.throwIfAborted();
       if (!exclusive) {
-        tempPath = upload ? remoteTempPath(remotePath) : makeTempPath(localPath);
+        tempPath = previous?.path ?? (upload ? remoteTempPath(remotePath) : makeTempPath(localPath));
         progress.tempCleaned = false;
       } else {
         // 排他创建发出后如断线，可能已有空文件或部分内容。保留目标供调用者确认。
         progress.targetState = 'may_be_partial';
       }
-      const hasher = crypto.createHash('sha256');
-      const transforms = [hashingTransform(hasher)];
+      if (previous) {
+        progress.phase = 'verifying';
+        const partialStats = upload ? await abortable(sftpLstat(sftp, previous.path), signal) : await fs.promises.lstat(previous.path);
+        if (!partialStats.isFile() || partialStats.size !== previous.bytes || previous.bytes > (progress.totalBytes ?? 0)) {
+          throw new AppError('TRANSFER_FAILED', 'Partial file size or type changed. Retry with restart=true.');
+        }
+        const partialStream = upload ? createRemoteReadStream(sftp, previous.path, 0, previous.bytes)
+          : fs.createReadStream(previous.path, { end: previous.bytes - 1 });
+        const partialHash = crypto.createHash('sha256');
+        await readIntoHash(partialStream, partialHash, signal);
+        if (partialHash.copy().digest('hex') !== previous.sha256) {
+          throw new AppError('TRANSFER_FAILED', 'Partial file checksum changed. Retry with restart=true.');
+        }
+        acknowledgedHasher = partialHash;
+        if (upload) {
+          await readIntoHash(fs.createReadStream(localPath, { end: previous.bytes - 1 }), hasher, signal);
+          if (hasher.copy().digest('hex') !== previous.sha256) throw new AppError('SOURCE_CHANGED', 'Source prefix changed. Create a new preview.');
+        }
+        prefixValidated = true;
+        if (!upload) await readIntoHash(fs.createReadStream(previous.path, { end: previous.bytes - 1 }), hasher, signal);
+        acknowledged = previous.bytes;
+        checkpoint!.resumedBytes = previous.bytes;
+      }
+      const startAt = acknowledged;
+      const transforms: Transform[] = [hashingTransform(hasher)];
       if (this.config.transferRateLimitBps > 0) transforms.push(new RateLimitTransform(this.config.transferRateLimitBps));
       progress.phase = 'transferring';
-      const source = upload ? fs.createReadStream(localPath) : createRemoteReadStream(sftp, remotePath);
+      const source = upload ? fs.createReadStream(localPath, { start: startAt }) : createRemoteReadStream(sftp, remotePath, startAt);
       // ssh2 1.17.0 对每个成功的 SFTP WRITE 累加 bytesWritten，类型声明未暴露该属性。
       const destination = upload
-        ? sftp.createWriteStream(tempPath ?? remotePath, { flags: 'wx', mode: 0o600 }) as unknown as Writable & { bytesWritten: number }
-        : fs.createWriteStream(tempPath!, { flags: 'wx', mode: 0o600 });
-      progress.measureBytes = () => destination.bytesWritten;
-      pendingPipe = pipeWithSignal(source, transforms, destination, signal);
+        ? sftp.createWriteStream(tempPath ?? remotePath, { flags: startAt ? 'r+' : 'wx', start: startAt, mode: 0o600 }) as unknown as Writable & { bytesWritten: number }
+        : fs.createWriteStream(tempPath!, { flags: startAt ? 'r+' : 'wx', start: startAt, mode: 0o600 });
+      ownsTemp = Boolean(previous);
+      destination.once('open', () => { ownsTemp = tempPath !== undefined; });
+      const sink = checkpoint ? checkpointDestination(destination, (chunk) => { acknowledgedHasher.update(chunk); acknowledged += chunk.length; }) : destination;
+      progress.measureBytes = () => checkpoint ? acknowledged : destination.bytesWritten;
+      pendingPipe = pipeWithSignal(source, transforms, sink, signal);
       try {
         await abortable(pendingPipe, signal);
       } catch (error) {
@@ -578,12 +780,20 @@ export class SftpService {
         throw error;
       }
       pendingPipe = undefined;
-      progress.bytesTransferred = destination.bytesWritten;
+      progress.bytesTransferred = progress.measureBytes();
       delete progress.measureBytes;
       if (progress.totalBytes !== null && progress.bytesTransferred !== progress.totalBytes) {
         throw new AppError('TRANSFER_FAILED', '文件大小在传输期间发生变化');
       }
-      sha256 = hasher.digest('hex');
+      if (params.sourceVersion) {
+        if (upload) assertSourceVersion(params.sourceVersion, localSourceVersion(assertLocalSourceFile(localPath)));
+        else {
+          const current = await abortable(sftpLstat(sftp, remotePath), signal);
+          if (!current.isFile()) throw new AppError('SOURCE_CHANGED', 'Batch source is no longer a regular file');
+          assertSourceVersion(params.sourceVersion, { size: current.size, mtime: current.mtime });
+        }
+      }
+      sha256 = hasher.copy().digest('hex');
       if (params.expectedSha256 !== undefined && sha256 !== params.expectedSha256.toLowerCase()) {
         throw new AppError('TRANSFER_FAILED', '传输流 SHA-256 与 expectedSha256 不符');
       }
@@ -637,20 +847,30 @@ export class SftpService {
       this.logger.debug('sftp.transfer.error', { direction, code: (error as { code?: unknown })?.code });
       throw new AppError('TRANSFER_FAILED', upload ? '上传失败' : '下载失败', { cause: error });
     } finally {
+      const interrupted = signal.aborted && ['TRANSFER_CANCELLED', 'TRANSFER_TIMEOUT', 'CONNECTION_LOST'].includes((signal.reason as AppError)?.code);
+      const keepPartial = checkpoint && tempPath && ownsTemp && acknowledged > 0 && interrupted && progress.phase === 'transferring';
+      const keepPrevious = previous && !prefixValidated && progress.targetState === 'untouched';
       progress.phase = 'cleaning';
-      // 本机需先等流关闭。远端清理请求本身有明确时限，随后关闭独立通道。
-      if (!upload && pendingPipe) await cleanupWithin(pendingPipe);
-      if (tempPath && upload) {
+      if (pendingPipe) await cleanupWithin(pendingPipe);
+      if (keepPartial) {
+        checkpoint.partial = { path: tempPath!, bytes: acknowledged, sha256: acknowledgedHasher.copy().digest('hex') };
+      } else if (!keepPrevious && tempPath && upload && (!checkpoint || ownsTemp)) {
         progress.tempCleaned = await cleanupWithin(sftpUnlink(sftp, tempPath).catch((error: unknown) => {
           if (!isSftpNoSuchFile(error)) throw error;
         }));
-      } else if (tempPath) {
+      } else if (!keepPrevious && tempPath && (!checkpoint || ownsTemp)) {
         try {
           fs.unlinkSync(tempPath);
           progress.tempCleaned = true;
         } catch (error) {
           progress.tempCleaned = (error as NodeJS.ErrnoException).code === 'ENOENT';
         }
+      }
+      if (checkpoint && !keepPartial && !keepPrevious) {
+        if (tempPath && ownsTemp && !progress.tempCleaned && progress.targetState === 'untouched') {
+          // A failed unlink can be retried via batch discard. Zero bytes marks cleanup-only.
+          checkpoint.partial = { path: tempPath, bytes: 0, sha256: '' };
+        } else if (!tempPath || progress.tempCleaned || progress.targetState === 'published') delete checkpoint.partial;
       }
       if (progress.measureBytes) {
         progress.bytesTransferred = progress.measureBytes();

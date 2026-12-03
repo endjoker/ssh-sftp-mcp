@@ -150,6 +150,7 @@ test('密码认证、exec 输出与退出码、超时与截断、连接复用', 
   assert.deepEqual(Object.keys(echo).sort(), [
     'durationMs',
     'exitCode',
+    'outcome',
     'signal',
     'stderr',
     'stderrBytes',
@@ -537,11 +538,14 @@ test('长任务：轮询增量、取消语义、断线状态', async () => {
 });
 async function withTransferClient(
   body: (invoke: (name: string, args: Record<string, unknown>, timeout?: number) => Promise<ToolCall>, id: string) => Promise<void>,
+  transferRateLimitBps = 0,
+  transferTimeoutMs = 2200,
 ) {
   const localBuilt = buildServer({ config: loadConfig({
     SSH_MCP_KNOWN_HOSTS: knownHostsPath,
     SSH_MCP_MAX_ACTIVE_TRANSFERS: '1',
-    SSH_MCP_TRANSFER_TIMEOUT_MS: '2200',
+    SSH_MCP_TRANSFER_TIMEOUT_MS: String(transferTimeoutMs),
+    SSH_MCP_TRANSFER_RATE_LIMIT_BPS: String(transferRateLimitBps),
   }), logger: createLogger('silent') });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const localClient = new Client({ name: 'transfer-it', version: '1.0.0' });
@@ -599,7 +603,7 @@ test('后台下载：立即返回、支持进度与取消，释放槽位且保�
 
     const next = expectOk(await invoke('sftp_download_start', { connectionId, remotePath: testRemotePath(fast), localPath: output }));
     const completed = await waitForTransfer(invoke, String(next['transferId']), terminal);
-    assert.equal(completed['state'], 'completed');
+    assert.equal(completed['state'], 'completed', JSON.stringify(completed));
     assert.equal(completed['targetState'], 'published');
     assert.equal(completed['bytesTransferred'], 4);
     assert.equal(fs.readFileSync(output, 'utf8'), 'fast');
@@ -647,7 +651,7 @@ test('后台上传：单遍哈希、发布前回读和非原子排他创建', as
     const expectedSha256 = crypto.createHash('sha256').update('new data').digest('hex');
     const matched = expectOk(await invoke('sftp_upload_start', { ...args, expectedSha256 }));
     const completed = await waitForTransfer(invoke, String(matched['transferId']), terminal);
-    assert.equal(completed['state'], 'completed');
+    assert.equal(completed['state'], 'completed', JSON.stringify(completed));
     assert.equal(completed['bytesVerified'], 0);
     const result = completed['result'] as Record<string, unknown>;
     assert.equal(result['expectedSha256Matched'], true);
@@ -686,5 +690,253 @@ test('传输时限覆盖回读与发布，发布应答丢失时标记结果未�
     assert.equal(publishStatus['state'], 'timed_out');
     assert.equal(publishStatus['targetState'], 'unknown');
     assert.equal(fs.readFileSync(publishTarget, 'utf8'), 'ready');
+  });
+});
+
+
+test('清单模式：预览、嵌套下载、过滤、保留已有文件、重试续传与丢弃', async () => {
+  await withTransferClient(async (invoke, connectionId) => {
+    const localRoot = path.join(tmp, 'batch-local');
+    const remoteRoot = path.join(tmp, 'batch-remote');
+    fs.mkdirSync(path.join(localRoot, 'logs', 'nested'), { recursive: true });
+    fs.mkdirSync(remoteRoot, { recursive: true });
+    fs.writeFileSync(path.join(localRoot, 'logs', 'app.log'), 'app-log');
+    fs.writeFileSync(path.join(localRoot, 'logs', 'nested', 'old.log'), 'old-log');
+    fs.writeFileSync(path.join(localRoot, 'notes.txt'), 'ignore');
+    fs.writeFileSync(path.join(remoteRoot, 'keep.log'), 'keep-me');
+    const base = { connectionId, localRoot, remoteRoot: testRemotePath(remoteRoot), remotePathStyle: 'posix' };
+    const plan = expectOk(await invoke('sftp_batch_plan', { ...base, direction: 'upload', include: '**/*.log', allowNonAtomicNoOverwrite: true }));
+    const files = plan['files'] as Array<Record<string, unknown>>;
+    assert.deepEqual(files.map((file) => file['relativePath']), ['logs/app.log', 'logs/nested/old.log']);
+    assert.equal(plan['totalFiles'], 2);
+    const started = expectOk(await invoke('sftp_batch_start', { batchId: plan['batchId'] }));
+    assert.equal(started['state'], 'running');
+    const completed = await waitForBatch(invoke, String(plan['batchId']), (status) => status['state'] !== 'running');
+    assert.equal(completed['state'], 'completed', JSON.stringify(completed));
+    assert.deepEqual(fs.readFileSync(path.join(remoteRoot, 'logs', 'app.log'), 'utf8'), 'app-log');
+    assert.equal(fs.readFileSync(path.join(remoteRoot, 'logs', 'nested', 'old.log'), 'utf8'), 'old-log');
+    assert.equal(fs.readFileSync(path.join(remoteRoot, 'keep.log'), 'utf8'), 'keep-me');
+
+    const secondPlan = expectOk(await invoke('sftp_batch_plan', { ...base, direction: 'upload', include: '**/*.log' }));
+    assert.equal(secondPlan['totalFiles'], 2);
+    assert.equal((secondPlan['counts'] as any).skipped, 2);
+    const filteredPlan = expectOk(await invoke('sftp_batch_plan', { ...base, direction: 'upload', include: '**/*.txt', allowNonAtomicNoOverwrite: true }));
+    assert.equal(((filteredPlan['files'] as any[])[0] as any)['relativePath'], 'notes.txt');
+    const discarded = expectOk(await invoke('sftp_batch_discard', { batchId: filteredPlan['batchId'] }));
+    assert.equal(discarded['discarded'], true);
+    assert.equal(fs.existsSync(path.join(remoteRoot, 'notes.txt')), false);
+
+    const downloadRoot = path.join(tmp, 'batch-download');
+    fs.mkdirSync(downloadRoot);
+    const planDown = expectOk(await invoke('sftp_batch_plan', { ...base, direction: 'download', localRoot: downloadRoot, include: '**/*.log' }));
+    const downloadStart = expectOk(await invoke('sftp_batch_start', { batchId: planDown['batchId'] }));
+    assert.equal(downloadStart['state'], 'running');
+    const downloadDone = await waitForBatch(invoke, String(planDown['batchId']), (status) => status['state'] !== 'running');
+    assert.equal((downloadDone['counts'] as Record<string, number>).completed, 3);
+    assert.equal(fs.readFileSync(path.join(downloadRoot, 'logs', 'nested', 'old.log'), 'utf8'), 'old-log');
+    assert.equal(fs.readFileSync(path.join(downloadRoot, 'keep.log'), 'utf8'), 'keep-me');
+    for (const id of [plan['batchId'], secondPlan['batchId'], planDown['batchId']]) {
+      expectOk(await invoke('sftp_batch_discard', { batchId: id }));
+    }
+  }, 0, 30_000);
+});
+
+test('批量取消保留已完成文件并续传确认安全的临时文件', async () => {
+  await withTransferClient(async (invoke, connectionId) => {
+    const localRoot = path.join(tmp, 'batch-resume-local');
+    const remoteRoot = path.join(tmp, 'batch-resume-remote');
+    fs.mkdirSync(localRoot); fs.mkdirSync(remoteRoot);
+    fs.writeFileSync(path.join(remoteRoot, '01.log'), 'first');
+    fs.writeFileSync(path.join(remoteRoot, '02.log'), '2'.repeat(2_000_000));
+    const args = { connectionId, direction: 'download', localRoot, remoteRoot: testRemotePath(remoteRoot), remotePathStyle: 'posix', include: '*.log' };
+    const plan = expectOk(await invoke('sftp_batch_plan', args));
+    const started = expectOk(await invoke('sftp_batch_start', { batchId: plan['batchId'] }));
+    const active = await waitForBatch(invoke, String(plan['batchId']), async (status) => {
+      const transferId = status['activeTransferId'];
+      if (!transferId) return false;
+      const transfer = expectOk(await invoke('sftp_transfer_status', { transferId }));
+      return transfer['phase'] === 'transferring' && Number(transfer['bytesTransferred']) >= 64 * 1024;
+    });
+    assert.ok(active['activeTransferId']);
+    expectOk(await invoke('sftp_batch_cancel', { batchId: plan['batchId'] }));
+    const cancelled = await waitForBatch(invoke, String(plan['batchId']), (status) => status['state'] === 'cancelled');
+    assert.equal((cancelled['counts'] as Record<string, number>).completed, 1);
+    assert.equal((cancelled['counts'] as Record<string, number>).interrupted, 1);
+    assert.equal(fs.readFileSync(path.join(localRoot, '01.log'), 'utf8'), 'first');
+    const resume = expectOk(await invoke('sftp_batch_retry', { batchId: plan['batchId'] }));
+    assert.equal(resume['state'], 'running');
+    const done = await waitForBatch(invoke, String(plan['batchId']), (status) => status['state'] !== 'running');
+    assert.equal(done['state'], 'completed', JSON.stringify(done));
+    assert.equal((done['counts'] as Record<string, number>).completed, 2);
+    const entry = (done['files'] as Array<Record<string, any>>).find((file) => file['relativePath'] === '02.log');
+    assert.ok(entry);
+    assert.ok(Number(entry['resumedBytes']) > 0);
+    assert.equal(fs.readFileSync(path.join(localRoot, '02.log'), 'utf8'), '2'.repeat(2_000_000));
+    expectOk(await invoke('sftp_batch_discard', { batchId: plan['batchId'] }));
+  }, 256 * 1024, 30_000);
+});
+
+test('批量续传拒绝变更的源文件且不覆盖目标，并分页返回文件清单', async () => {
+  await withTransferClient(async (invoke, connectionId) => {
+    const localRoot = path.join(tmp, 'batch-change-local');
+    const remoteRoot = path.join(tmp, 'batch-change-remote');
+    fs.mkdirSync(localRoot); fs.mkdirSync(remoteRoot);
+    fs.writeFileSync(path.join(localRoot, 'a.log'), 'planned');
+    fs.writeFileSync(path.join(localRoot, 'b.log'), 'changed');
+    fs.writeFileSync(path.join(remoteRoot, 'b.log'), 'preserve');
+    const args = { connectionId, direction: 'upload', localRoot, remoteRoot: testRemotePath(remoteRoot), remotePathStyle: 'posix', include: '*.log' };
+    const plan = expectOk(await invoke('sftp_batch_plan', args));
+    assert.equal((plan['counts'] as Record<string, number>).skipped, 1);
+    fs.writeFileSync(path.join(localRoot, 'a.log'), 'modified-after-preview');
+    const start = expectOk(await invoke('sftp_batch_start', { batchId: plan['batchId'] }));
+    const status = await waitForBatch(invoke, String(plan['batchId']), (snapshot) => snapshot['state'] !== 'running');
+    assert.equal(status['state'], 'completed_with_errors');
+    assert.equal((status['counts'] as Record<string, number>).failed, 1);
+    assert.equal((((status['files'] as any[])[0] as Record<string, any>)['error'] as Record<string, any>)['code'], 'SOURCE_CHANGED');
+    assert.equal(fs.readFileSync(path.join(remoteRoot, 'b.log'), 'utf8'), 'preserve');
+    const page = expectOk(await invoke('sftp_batch_status', { batchId: plan['batchId'], pageSize: 1 }));
+    assert.equal((page['files'] as unknown[]).length, 1);
+    assert.equal(page['nextOffset'], 1);
+    expectOk(await invoke('sftp_batch_discard', { batchId: plan['batchId'] }));
+  });
+});
+
+async function waitForBatch(invoke: Invoke, batchId: string, predicate: (snapshot: Record<string, any>) => boolean | Promise<boolean>) {
+  let last: Record<string, any> | undefined;
+  for (let attempt = 0; attempt < 1_200; attempt += 1) {
+    last = expectOk(await invoke('sftp_batch_status', { batchId, pageSize: 20 }));
+    if (await predicate(last)) return last;
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  }
+  const diagnostics = expectOk(await invoke('diagnostics_recent', {}));
+  assert.fail(`Batch did not reach the expected state: ${JSON.stringify({ status: last, diagnostics })}`);
+}
+
+test('sftp_read_text：tail/range 偏移、eof 与快照校验', async () => {
+  await withTransferClient(async (invoke, connectionId) => {
+    const toRemote = (value: string): string => value.split(path.sep).join('/');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-read-text-'));
+    const file = path.join(dir, 'app.log');
+    const content = Array.from({ length: 200 }, (_value, index) => `line-${index + 1}\n`).join('');
+    fs.writeFileSync(file, content);
+    const size = Buffer.byteLength(content);
+
+    const tail = expectOk(await invoke('sftp_read_text', {
+      connectionId, remotePath: toRemote(file), mode: 'tail', length: 256,
+    }));
+    assert.equal(tail['fileSize'], size);
+    assert.equal(tail['snapshotSize'], size);
+    assert.equal(tail['eof'], true);
+    assert.ok(String(tail['content']).endsWith('line-200\n'));
+
+    const range = expectOk(await invoke('sftp_read_text', {
+      connectionId, remotePath: toRemote(file), mode: 'range', offset: 0, length: 256,
+    }));
+    assert.equal(range['startOffset'], 0);
+    assert.match(String(range['content']), /^line-1\n/);
+    assert.equal(range['truncated'], true);
+    assert.equal(range['eof'], false);
+
+    const next = expectOk(await invoke('sftp_read_text', {
+      connectionId, remotePath: toRemote(file), mode: 'range', offset: 256, length: 256,
+    }));
+    assert.equal(next['startOffset'], 256);
+    assert.equal(next['truncated'], true);
+
+    expectError(await invoke('sftp_read_text', {
+      connectionId, remotePath: toRemote(file), mode: 'range', offset: 0, length: 256, expectedSize: size + 10,
+    }), 'SOURCE_CHANGED');
+    expectError(await invoke('sftp_read_text', {
+      connectionId, remotePath: toRemote(path.join(dir, 'missing.log')),
+    }), 'FILE_NOT_FOUND');
+    expectError(await invoke('sftp_read_text', {
+      connectionId, remotePath: toRemote(dir),
+    }), 'INVALID_ARGUMENT');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+async function waitCommandBatch(invoke: Invoke, batchId: string, predicate: (snapshot: Record<string, any>) => boolean) {
+  let last: Record<string, any> | undefined;
+  for (let attempt = 0; attempt < 400; attempt += 1) {
+    last = expectOk(await invoke('ssh_exec_batch_status', { batchId }));
+    if (predicate(last)) return last;
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail(`Command batch did not reach the expected state: ${JSON.stringify(last)}`);
+}
+
+test('ssh_exec_batch：顺序执行、退出码、stopOnError 与输出分页', async () => {
+  await withTransferClient(async (invoke, connectionId) => {
+    const started = expectOk(await invoke('ssh_exec_batch_start', {
+      connectionId, name: 'diagnostics',
+      steps: [
+        { id: 'one', command: 'test:echo' },
+        { id: 'two', command: 'test:exit3' },
+        { id: 'three', command: 'test:echo' },
+      ],
+      stopOnError: true,
+    }));
+    assert.equal(started['totalSteps'], 3);
+    const batchId = String(started['batchId']);
+    const done = await waitCommandBatch(invoke, batchId, (snapshot) => snapshot['state'] !== 'running');
+    assert.equal(done['state'], 'completed_with_errors');
+    const steps = done['steps'] as Array<Record<string, any>>;
+    assert.deepEqual(steps.map((step) => step['state']), ['succeeded', 'failed', 'blocked']);
+    assert.equal(steps[0]!['exitCode'], 0);
+    assert.equal(steps[1]!['exitCode'], 3);
+    assert.equal(steps[2]!['exitCode'], null);
+
+    const page = expectOk(await invoke('ssh_exec_batch_status', { batchId, stepId: 'one', maxBytes: 4096 }));
+    const output = page['output'] as Record<string, any>;
+    assert.match(String(output['stdout']['text']), /hello-from-remote/);
+    assert.equal(output['stdout']['eof'], true);
+
+    const continued = expectOk(await invoke('ssh_exec_batch_start', {
+      connectionId,
+      steps: [
+        { id: 'a', command: 'test:exit3' },
+        { id: 'b', command: 'test:echo' },
+      ],
+      stopOnError: false,
+    }));
+    const continuedDone = await waitCommandBatch(invoke, String(continued['batchId']), (snapshot) => snapshot['state'] !== 'running');
+    assert.equal(continuedDone['state'], 'completed_with_errors');
+    const continuedSteps = continuedDone['steps'] as Array<Record<string, any>>;
+    assert.deepEqual(continuedSteps.map((step) => step['state']), ['failed', 'succeeded']);
+  });
+});
+
+test('ssh_exec_batch：取消后不再启动后续步骤，断线记为 unknown', async () => {
+  await withTransferClient(async (invoke, connectionId) => {
+    const started = expectOk(await invoke('ssh_exec_batch_start', {
+      connectionId,
+      steps: [
+        { id: 'slow', command: 'test:slow' },
+        { id: 'after', command: 'test:echo' },
+      ],
+      stopOnError: false,
+    }));
+    const batchId = String(started['batchId']);
+    await new Promise<void>((resolve) => setTimeout(resolve, 300));
+    expectOk(await invoke('ssh_exec_batch_cancel', { batchId }));
+    const cancelled = await waitCommandBatch(invoke, batchId, (snapshot) => ['cancelled', 'unknown_after_disconnect'].includes(String(snapshot['state'])));
+    assert.equal(cancelled['state'], 'cancelled');
+    const steps = cancelled['steps'] as Array<Record<string, any>>;
+    assert.equal(steps[0]!['state'], 'cancelled');
+    assert.equal(steps[1]!['state'], 'blocked');
+
+    const lost = expectOk(await invoke('ssh_exec_batch_start', {
+      connectionId,
+      steps: [{ id: 'lost-slow', command: 'test:slow' }],
+      stopOnError: true,
+    }));
+    const lostId = String(lost['batchId']);
+    await new Promise<void>((resolve) => setTimeout(resolve, 200));
+    await invoke('ssh_disconnect', { connectionId });
+    const unknown = await waitCommandBatch(invoke, lostId, (snapshot) => snapshot['state'] !== 'running');
+    assert.equal(unknown['state'], 'unknown_after_disconnect');
+    assert.equal((unknown['steps'] as Array<Record<string, any>>)[0]!['state'], 'unknown');
+    assert.equal((unknown['steps'] as Array<Record<string, any>>)[0]!['errorCode'], 'COMMAND_RESULT_UNKNOWN');
   });
 });

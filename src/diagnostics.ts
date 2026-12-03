@@ -1,6 +1,6 @@
-﻿import type { Logger } from './logger.js';
+import type { Logger } from './logger.js';
 
-const safeFields = ['connection', 'transferId', 'direction', 'state', 'bytesTransferred', 'targetState', 'tempCleaned', 'code', 'durationMs'];
+const safeFields = ['connection', 'transferId', 'direction', 'state', 'bytesTransferred', 'targetState', 'tempCleaned', 'code', 'durationMs', 'batchId', 'step', 'attempt', 'phase', 'retry', 'stage', 'task'];
 type Level = 'debug' | 'info' | 'warn' | 'error';
 type RecordValue = string | number | boolean;
 

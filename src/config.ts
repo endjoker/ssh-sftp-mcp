@@ -21,6 +21,12 @@ export interface Config {
   maxExecTimeoutMs: number;
   taskMaxLifetimeMs: number;
   taskOutputBufferBytes: number;
+  maxBatches: number;
+  batchMaxSteps: number;
+  batchMaxDurationMs: number;
+  batchStepCommandChars: number;
+  batchCommandChars: number;
+  readTextMaxBytes: number;
   maxOutputBytes: number;
   transferTimeoutMs: number;
   transferRateLimitBps: number;
@@ -93,6 +99,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     maxExecTimeoutMs,
     taskMaxLifetimeMs: readInt(env, 'SSH_MCP_TASK_MAX_LIFETIME_MS', 3_600_000, 1_000, 86_400_000),
     taskOutputBufferBytes: readInt(env, 'SSH_MCP_TASK_OUTPUT_BUFFER_BYTES', 4_194_304, 4_096, 268_435_456),
+    maxBatches: readInt(env, 'SSH_MCP_MAX_BATCHES', 8, 1, 64),
+    batchMaxSteps: readInt(env, 'SSH_MCP_BATCH_MAX_STEPS', 20, 1, 100),
+    batchMaxDurationMs: readInt(env, 'SSH_MCP_BATCH_MAX_DURATION_MS', 600_000, 1_000, 86_400_000),
+    batchStepCommandChars: readInt(env, 'SSH_MCP_BATCH_STEP_COMMAND_CHARS', 16_384, 256, 100_000),
+    batchCommandChars: readInt(env, 'SSH_MCP_BATCH_COMMAND_CHARS', 65_536, 256, 1_000_000),
+    readTextMaxBytes: readInt(env, 'SSH_MCP_READ_TEXT_MAX_BYTES', 262_144, 1_024, 4_194_304),
     maxOutputBytes: readInt(env, 'SSH_MCP_MAX_OUTPUT_BYTES', 1_048_576, 1_024, 268_435_456),
     // 传输时限必须为正：不设总时限会让磁盘满/对端假死时长期占用资源。
     transferTimeoutMs: readInt(env, 'SSH_MCP_TRANSFER_TIMEOUT_MS', 3_600_000, 1_000, 86_400_000),

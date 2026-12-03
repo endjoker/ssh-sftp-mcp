@@ -25,6 +25,17 @@ const EXPECTED_TOOLS = [
   'sftp_transfer_cancel',
   'sftp_transfer_list',
   'diagnostics_recent',
+  'sftp_batch_plan',
+  'sftp_batch_start',
+  'sftp_batch_status',
+  'sftp_batch_retry',
+  'sftp_batch_cancel',
+  'sftp_batch_discard',
+  'sftp_read_text',
+  'ssh_exec_batch_start',
+  'ssh_exec_batch_status',
+  'ssh_exec_batch_cancel',
+  'ssh_exec_batch_retry',
 ];
 
 function createTransport(): StdioClientTransport {
