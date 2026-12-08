@@ -98,6 +98,7 @@ export class TransferManager {
           job.endedAt = new Date().toISOString();
           release();
           const fields = {
+            connection: connectionId,
             transferId, direction, state: job.state, bytesTransferred: progress.bytesTransferred,
             targetState: progress.targetState, tempCleaned: progress.tempCleaned, code: job.error?.code,
           };
@@ -109,7 +110,7 @@ export class TransferManager {
     };
     this.jobs.set(transferId, job);
     void job.completion.catch(() => undefined);
-    this.logger.info('sftp.transfer.started', { transferId, direction });
+    this.logger.info('sftp.transfer.started', { connection: connectionId, transferId, direction });
     return { status: this.snapshot(job), completion: job.completion };
   }
 
@@ -120,6 +121,15 @@ export class TransferManager {
   list() {
     this.prune();
     return [...this.jobs.values()].reverse().map((job) => this.snapshot(job, false));
+  }
+
+  /** Number of unfinished transfers on one connection (for ssh_disconnect). */
+  activeCountFor(connectionId: string): number {
+    let count = 0;
+    for (const job of this.jobs.values()) {
+      if (job.endedAt === null && job.connectionId === connectionId) count += 1;
+    }
+    return count;
   }
 
   cancel(transferId: string) {

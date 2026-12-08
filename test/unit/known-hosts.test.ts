@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import {
   fingerprintOf,
   keyTypeOf,
+  preferredHostKeyAlgorithms,
   verifyHostKey,
   verdictToError,
 } from '../../src/known-hosts.js';
@@ -104,4 +105,34 @@ test('注释与空行被忽略', () => {
   const blob = keyBlob();
   const content = `# comment\n\n${line('example.com', blob)}\n`;
   assert.equal(verifyHostKey(content, 'example.com', 22, blob).result, 'match');
+});
+
+test('主机密钥算法偏好：ssh-rsa 记录映射为 rsa-sha2，且跳过 revoked 条目', () => {
+  const rsa = keyBlob('ssh-rsa');
+  const ed = keyBlob('ssh-ed25519', 9);
+  const content = [
+    line('example.com', rsa, '@revoked'),
+    line('example.com', rsa),
+    line('example.com', ed),
+  ].join('\n');
+  assert.deepEqual(preferredHostKeyAlgorithms(content, 'example.com', 22), [
+    'rsa-sha2-512', 'rsa-sha2-256', 'ssh-ed25519',
+  ]);
+});
+
+test('主机密钥算法偏好遵守端口匹配且不产生 ssh-rsa', () => {
+  const rsa = keyBlob('ssh-rsa');
+  const content = line('[example.com]:2222', rsa);
+  assert.deepEqual(preferredHostKeyAlgorithms(content, 'example.com', 2222), ['rsa-sha2-512', 'rsa-sha2-256']);
+  assert.deepEqual(preferredHostKeyAlgorithms(content, 'example.com', 22), []);
+});
+
+test('拒连错误展示对端指纹并标注待核验', () => {
+  const stored = keyBlob('ssh-ed25519', 1);
+  const offered = keyBlob('ssh-ed25519', 2);
+  const verdict = verifyHostKey(line('example.com', stored), 'example.com', 22, offered);
+  const error = verdictToError(verdict, 'example.com', 22, '/tmp/known_hosts', fingerprintOf(offered));
+  assert.match(error.message, /SHA256:/);
+  assert.match(error.message, /待独立核验/);
+  assert.equal(error.details?.['serverFingerprint'], fingerprintOf(offered));
 });

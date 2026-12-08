@@ -29,33 +29,120 @@ export interface ExecChannelHandle {
   exited: () => ExecExitState;
 }
 
+export interface OpenExecOptions {
+  /** 调用方取消信号：只影响尚未完成通道打开的等待。 */
+  signal?: AbortSignal;
+  /** exec 确认的绝对截止时间（epoch ms），覆盖“申请通道 → 通道打开”阶段。 */
+  deadlineAt?: number;
+}
+
+/** 关闭或取消后等待底层 close 的宽限期。超过后强制收尾并隔离连接。 */
+export const CHANNEL_CLOSE_GRACE_MS = 2_000;
+/** exec 确认超时后，等待迟到回调的观察期；仍未到达则隔离连接，回收挂起的通道请求。 */
+export const CHANNEL_OPEN_WATCHDOG_MS = 5_000;
+
+// ssh2 1.17.0 sets a numeric reason for SSH_MSG_CHANNEL_OPEN_FAILURE.
+// Other Client.exec callback errors can arrive after the exec request was sent.
+const CHANNEL_RESOURCE_SHORTAGE = 4;
+
+function classifyExecOpenError(error: unknown, label: string): AppError {
+  const reason = (error as { reason?: unknown } | undefined)?.reason;
+  if (typeof reason === 'number') {
+    return new AppError(reason === CHANNEL_RESOURCE_SHORTAGE ? 'LIMIT_EXCEEDED' : 'INVALID_ARGUMENT',
+      `${label}：远端拒绝打开 SSH 会话通道，命令尚未发送`, {
+        cause: error,
+        details: { retryableChannelOpen: reason === CHANNEL_RESOURCE_SHORTAGE },
+      });
+  }
+  return new AppError('COMMAND_RESULT_UNKNOWN', `${label}：未能确认远端是否已接收命令，未自动重放`, {
+    cause: error,
+  });
+}
+
+function abortError(signal: AbortSignal): unknown {
+  return signal.reason instanceof AppError
+    ? signal.reason
+    : new AppError('TRANSFER_CANCELLED', 'Command was cancelled');
+}
+
 export function openExecChannel(
   manager: ConnectionManager,
   connectionId: string,
   command: string,
   label: string,
+  options: OpenExecOptions = {},
 ): Promise<ExecChannelHandle> {
+  options.signal?.throwIfAborted();
   const { entry, release } = manager.acquireChannel(connectionId);
   manager.touch(entry);
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    const fail = (error: AppError): void => {
+    let timer: NodeJS.Timeout | undefined;
+    let watchdog: NodeJS.Timeout | undefined;
+
+    const clearWatchdog = (): void => {
+      if (watchdog) clearTimeout(watchdog);
+      watchdog = undefined;
+    };
+    const watchLateOpen = (): void => {
+      if (watchdog) return;
+      watchdog = setTimeout(() => {
+        // The exec request never resolved. No channel handle exists to close,
+        // so close the whole session to reclaim the pending channel request.
+        manager.destroyUnresponsive(connectionId, 'exec channel open unconfirmed');
+      }, CHANNEL_OPEN_WATCHDOG_MS);
+      watchdog.unref?.();
+    };
+    const onAbort = (): void => fail(abortError(options.signal!), true);
+    const detach = (): void => {
+      if (timer) clearTimeout(timer);
+      timer = undefined;
+      options.signal?.removeEventListener('abort', onAbort);
+    };
+    const fail = (error: unknown, watchOpen = false): void => {
       if (settled) return;
       settled = true;
+      detach();
       release();
+      if (watchOpen) watchLateOpen();
       reject(error);
     };
 
+    if (options.signal) {
+      if (options.signal.aborted) {
+        fail(abortError(options.signal));
+        return;
+      }
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    if (options.deadlineAt !== undefined) {
+      const remaining = Math.max(0, options.deadlineAt - Date.now());
+      timer = setTimeout(() => fail(new AppError(
+        'COMMAND_RESULT_UNKNOWN',
+        `${label}：等待远端确认打开会话通道超时，无法确认命令是否已发送，未自动重放`,
+      ), true), remaining);
+      timer.unref?.();
+    }
+
     try {
       entry.client.exec(command, { pty: false }, (error, channel) => {
+        if (settled) {
+          clearWatchdog();
+          if (!error && channel) {
+            // A late exec reply still leaves a real channel to reclaim.
+            let closeTimer: NodeJS.Timeout;
+            channel.once('close', () => clearTimeout(closeTimer));
+            channel.on('error', ignoreChannelError);
+            closeTimer = setTimeout(() => manager.destroyUnresponsive(connectionId,
+              'late exec channel close unconfirmed'), CHANNEL_CLOSE_GRACE_MS);
+            closeTimer.unref?.();
+            safeTerminate(channel);
+          }
+          return;
+        }
         if (error) {
-          fail(
-            new AppError('CONNECTION_LOST', `${label}：无法在远端启动命令`, {
-              hint: '确认会话仍可用；部分服务器会限制并发 session 数量。',
-              cause: error,
-            }),
-          );
+          fail(classifyExecOpenError(error, label));
           return;
         }
 
@@ -74,20 +161,123 @@ export function openExecChannel(
           exitState.signal = signal ?? null;
           resolveExit({ ...exitState });
         });
-        channel.on('close', () => resolveClosed());
-        channel.on('error', () => resolveClosed());
+        channel.once('close', resolveClosed);
+        channel.on('error', ignoreChannelError);
 
-        if (settled) {
-          channel.close();
-          return;
-        }
         settled = true;
+        detach();
         resolve({ channel, release, closed, exitSignal, exited: () => ({ ...exitState }) });
       });
     } catch (error) {
-      fail(new AppError('CONNECTION_LOST', `${label}：发起远端命令失败`, { cause: error }));
+      fail(classifyExecOpenError(error, label));
     }
   });
+}
+
+/** Retry only a confirmed transient session-open rejection on a live connection. */
+export async function openExecChannelWithRetry(
+  manager: ConnectionManager,
+  connectionId: string,
+  command: string,
+  label: string,
+  logger: Logger,
+  policy: 'never' | 'before-dispatch',
+  signal?: AbortSignal,
+  deadlineAt?: number,
+): Promise<{ handle: ExecChannelHandle; attempt: number }> {
+  signal?.throwIfAborted();
+  const open = () => openExecChannel(manager, connectionId, command, label,
+    { ...(signal ? { signal } : {}), ...(deadlineAt !== undefined ? { deadlineAt } : {}) });
+  try {
+    return { handle: await open(), attempt: 1 };
+  } catch (error) {
+    if (policy === 'never' || signal?.aborted || manager.stateOf(connectionId) !== 'ready' ||
+      !(error instanceof AppError) || error.details?.retryableChannelOpen !== true) throw error;
+    logger.warn('ssh.connection.retry', { connection: connectionId.slice(0, 10), attempt: 2,
+      phase: 'opening_channel', code: error.code });
+    return { handle: await open(), attempt: 2 };
+  }
+}
+
+function ignoreChannelError(): void {
+  // Keep late errors handled after the operation-specific listeners are removed.
+}
+
+/** Wait for actual channel closure, including when exit arrives by itself. */
+export function monitorExecChannel(
+  manager: ConnectionManager,
+  connectionId: string,
+  handle: ExecChannelHandle,
+  onError?: (error: Error) => void,
+): { done: Promise<boolean>; stop: () => void } {
+  const { channel } = handle;
+  let finished = false;
+  let closeTimer: NodeJS.Timeout | undefined;
+  let watchdog: NodeJS.Timeout | undefined;
+  let resolveDone!: (confirmed: boolean) => void;
+  const done = new Promise<boolean>((resolve) => { resolveDone = resolve; });
+
+  const finish = (confirmed: boolean): void => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(closeTimer);
+    clearTimeout(watchdog);
+    channel.off('error', handleError);
+    resolveDone(confirmed);
+  };
+  const closeWithinGrace = (terminate: boolean): void => {
+    if (finished || watchdog) return;
+    watchdog = setTimeout(() => {
+      manager.destroyUnresponsive(connectionId, 'exec channel close unconfirmed');
+      finish(false);
+    }, CHANNEL_CLOSE_GRACE_MS);
+    watchdog.unref?.();
+    if (terminate) requestTermination(channel);
+    // Allow the peer to report the result of TERM, or drain data after a normal exit.
+    closeTimer = setTimeout(() => safeClose(channel), 300);
+    closeTimer.unref?.();
+  };
+  const handleError = (error: Error): void => {
+    onError?.(error);
+    closeWithinGrace(false);
+  };
+  channel.on('error', handleError);
+  void handle.closed.then(() => finish(true));
+  void handle.exitSignal.then(() => closeWithinGrace(false));
+  return { done, stop: () => closeWithinGrace(true) };
+}
+
+export async function waitForExecCompletion(
+  manager: ConnectionManager,
+  connectionId: string,
+  handle: ExecChannelHandle,
+  deadlineAt: number,
+  signal?: AbortSignal,
+  onError?: (error: Error) => void,
+): Promise<{ closedConfirmed: boolean; timedOut: boolean; cancelled: boolean }> {
+  const lifecycle = monitorExecChannel(manager, connectionId, handle, onError);
+  let timedOut = false;
+  let cancelled = false;
+  const onAbort = (): void => {
+    cancelled = true;
+    lifecycle.stop();
+  };
+  const timer = setTimeout(() => {
+    const exit = handle.exited();
+    if (exit.code !== null || exit.signal !== null) return;
+    timedOut = true;
+    lifecycle.stop();
+  }, Math.max(0, deadlineAt - Date.now()));
+  timer.unref?.();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+  try {
+    const closedConfirmed = await lifecycle.done;
+    return { closedConfirmed, timedOut, cancelled };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
 }
 
 export interface ExecResult {
@@ -118,7 +308,7 @@ export async function execCommand(
   timeoutMs: number,
   maxOutputBytes: number,
   logger: Logger,
-  options: { retry?: 'never' | 'before-dispatch' | 'idempotent-once' } = {},
+  options: { retry?: 'never' | 'before-dispatch'; signal?: AbortSignal } = {},
 ): Promise<ExecResult> {
   if (typeof command !== 'string' || command.trim() === '') {
     throw new AppError('INVALID_ARGUMENT', 'command 不能为空');
@@ -128,19 +318,17 @@ export async function execCommand(
   }
 
   const startedAt = Date.now();
-  const retry = options.retry ?? 'before-dispatch';
+  const deadlineAt = startedAt + timeoutMs;
   let handle: ExecChannelHandle;
   try {
-    handle = await openExecChannel(manager, connectionId, command, 'ssh_exec');
+    ({ handle } = await openExecChannelWithRetry(manager, connectionId, command, 'ssh_exec', logger,
+      options.retry ?? 'before-dispatch', options.signal, deadlineAt));
   } catch (error) {
-    if (retry === 'never') throw error;
-    logger.warn('ssh.connection.retry', {
-      connection: connectionId.slice(0, 10),
-      attempt: 1,
-      phase: 'opening_channel',
-      code: error instanceof AppError ? error.code : 'UNKNOWN',
-    });
-    handle = await openExecChannel(manager, connectionId, command, 'ssh_exec');
+    if (!(error instanceof AppError) || error.code !== 'COMMAND_RESULT_UNKNOWN') throw error;
+    if (options.signal?.aborted) throw abortError(options.signal);
+    logger.warn('ssh.exec.result_unknown', { connection: connectionId.slice(0, 10), phase: 'opening_channel' });
+    return { stdout: '', stderr: '', exitCode: null, signal: null, durationMs: Date.now() - startedAt,
+      timedOut: false, truncated: false, stdoutBytes: 0, stderrBytes: 0, outcome: 'unknown' };
   }
   const { channel, release } = handle;
 
@@ -172,44 +360,14 @@ export async function execCommand(
     if (chunk.length > slice.length) state.truncated = true;
   };
 
-  let timedOut = false;
-
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = (): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve();
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        channel.close();
-      } catch {
-        // 忽略
-      }
-      // 服务器若不回 close，1.5 秒后也不再等待。
-      setTimeout(finish, 1_500).unref?.();
-    }, timeoutMs);
-    timer.unref?.();
-
-    channel.on('data', (chunk: Buffer) => append('stdout', chunk));
-    // ssh2 的 stderr 是独立可读流，不通过 'stderr' 事件派发。
-    channel.stderr.on('data', (chunk: Buffer) => append('stderr', chunk));
-    channel.on('error', (error: Error) => {
-      logger.warn('ssh.exec.channel_error', { message: error.message });
-      finish();
-    });
-    void handle.closed.then(finish);
-    // 某些服务器（如真实 OpenSSH 在客户端主动 close 后）只回 exit-status 而不回 close；
-    // 收到退出状态后再给 300ms 收尾，确保输出排空且不长时间占用通道名额。
-    void handle.exitSignal.then(() => {
-      const timerAfterExit = setTimeout(finish, 300);
-      timerAfterExit.unref?.();
-    });
-  });
+  const onStdout = (chunk: Buffer): void => append('stdout', chunk);
+  const onStderr = (chunk: Buffer): void => append('stderr', chunk);
+  channel.on('data', onStdout);
+  channel.stderr.on('data', onStderr);
+  const { timedOut, cancelled } = await waitForExecCompletion(manager, connectionId, handle, deadlineAt,
+    options.signal, (error) => logger.warn('ssh.exec.channel_error', { message: error.message }));
+  channel.off('data', onStdout);
+  channel.stderr.off('data', onStderr);
 
   // 补上解码器尾部残留（例如被截断在多字节中间时）。
   const stdoutTail = stdoutDecoder.end();
@@ -219,6 +377,7 @@ export async function execCommand(
 
   release();
   const exit = handle.exited();
+  if (cancelled) throw abortError(options.signal!);
   const confirmed = exit.code !== null || exit.signal !== null;
   const outcome: ExecResult['outcome'] = timedOut
     ? 'timed_out'
@@ -244,4 +403,30 @@ export async function execCommand(
     stderrBytes: state.stderrBytes,
     outcome,
   };
+}
+
+export function safeClose(channel: ClientChannel): void {
+  try {
+    channel.close();
+  } catch {
+    // 忽略
+  }
+}
+
+/**
+ * Best-effort termination before closing a channel. OpenSSH honours the
+ * RFC 4254 "signal" request and reports SIGTERM via exit-status, so a timeout
+ * or cancel does not have to wait for the remote process to finish naturally.
+ */
+function safeTerminate(channel: ClientChannel): void {
+  requestTermination(channel);
+  safeClose(channel);
+}
+
+function requestTermination(channel: ClientChannel): void {
+  try {
+    channel.signal('TERM');
+  } catch {
+    // 服务器可能不支持 signal 请求；继续 close。
+  }
 }

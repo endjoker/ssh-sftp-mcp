@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -58,7 +59,9 @@ test('MCP stdio 端到端：初始化、工具发现与无副作用调用', asyn
 
   try {
     const serverVersion = client.getServerVersion();
+    const pkg = JSON.parse(fs.readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version: string };
     assert.equal(serverVersion?.name, 'ssh-sftp-mcp');
+    assert.equal(serverVersion?.version, pkg.version);
 
     const tools = await client.listTools();
     const names = tools.tools.map((tool) => tool.name).sort();

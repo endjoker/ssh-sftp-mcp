@@ -5,8 +5,14 @@ import type { Config } from './config.js';
 import type { ConnectionEntry, ConnectionManager } from './connection-manager.js';
 import { AppError, toToolError } from './errors.js';
 import { normalizeLocalPath } from './safe-path.js';
-import { directoryChain, localBatchFs, remoteBatchFs, validBatchName, type BatchFs } from './sftp-batch-fs.js';
-import { assertRemotePath, type SftpService, type SourceVersion, type TransferCheckpoint, type TransferResult } from './sftp.js';
+import {
+  directoryChain, localBatchFs, remoteBatchFs, validBatchName,
+  type BatchFs, type Entry as BatchEntry, type NamedEntry,
+} from './sftp-batch-fs.js';
+import {
+  assertRemotePath, isResumableCheckpoint,
+  type SftpService, type SourceVersion, type TransferCheckpoint, type TransferResult,
+} from './sftp.js';
 import type { Direction, TransferManager } from './transfer-manager.js';
 
 const MAX_BATCHES = 16;
@@ -59,23 +65,6 @@ interface Batch {
 
 const endpoint = (entry: ConnectionEntry) => JSON.stringify([entry.host, entry.port, entry.username, entry.serverFingerprint]);
 
-function minimatch(value: string, pattern: string): boolean {
-  const parts = pattern.replaceAll('\\', '/').replace(/^\.\//, '').split('/');
-  let regex = '^';
-  for (let index = 0; index < parts.length; index += 1) {
-    const part = parts[index]!;
-    if (part === '**') {
-      if (index === parts.length - 1) regex += '.*';
-      else if (parts[index + 1] === '**') continue;
-      else regex += '(?:[^/]+/)*';
-    } else {
-      regex += part.replace(/[.+^$()|{}]/g, '\\$&').replaceAll('*', '[^/]*').replaceAll('?', '[^/]');
-      if (index < parts.length - 1) regex += '/';
-    }
-  }
-  return new RegExp(regex + '$').test(value);
-}
-
 export class SftpBatches {
   private readonly batches = new Map<string, Batch>();
   private planning = 0;
@@ -91,6 +80,7 @@ export class SftpBatches {
 
   async plan(input: BatchOptions, requestSignal: AbortSignal) {
     this.prune();
+    if (this.stopping) throw new AppError('TRANSFER_CANCELLED', 'Server is shutting down');
     if (this.batches.size + this.planning >= MAX_BATCHES) {
       throw new AppError('LIMIT_EXCEEDED', 'Batch limit reached. Discard an old batch to free space.');
     }
@@ -128,21 +118,43 @@ export class SftpBatches {
     const walk = async (parts: string[], targetDirectoryExists: boolean): Promise<void> => {
       if (parts.length >= MAX_DEPTH) throw new AppError('LIMIT_EXCEEDED', 'Batch directory depth limit exceeded');
       const folded = new Set<string>();
-      const names: string[] = [];
-      for await (const name of source.names(source.join(sourceRoot, ...parts))) {
+      const entries: NamedEntry[] = [];
+      for await (const item of source.names(source.join(sourceRoot, ...parts))) {
         signal.throwIfAborted();
         if (++scanned > MAX_ENTRIES) throw new AppError('LIMIT_EXCEEDED', 'Batch scan exceeded 5000 directory entries');
-        names.push(name);
+        entries.push(item);
       }
-      for (const name of names.sort()) {
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      // One target directory listing replaces a stat per child when the
+      // filesystem can provide it; unreliable attrs still fall back to stat.
+      const targetIndex = targetDirectoryExists && target.index && entries.length > 0
+        ? await target.index(target.join(targetRoot, ...parts), MAX_ENTRIES)
+        : undefined;
+      const targetEntries = targetIndex?.entries;
+      // Windows 大小写不敏感目标需按小写折叠查找目录索引；若遇大小写冲突则回退 stat。
+      let targetFolded: Map<string, { entry: BatchEntry | undefined; ambiguous: boolean }> | undefined;
+      if (targetEntries && windowsTarget) {
+        targetFolded = new Map();
+        for (const [targetName, targetEntry] of targetEntries) {
+          const key = targetName.toLowerCase();
+          const prev = targetFolded.get(key);
+          if (!prev) targetFolded.set(key, { entry: targetEntry, ambiguous: false });
+          else {
+            prev.ambiguous = true;
+            prev.entry = undefined;
+          }
+        }
+      }
+      for (const item of entries) {
         signal.throwIfAborted();
+        const name = item.name;
         if (!validBatchName(name, windowsTarget || windowsSource)) {
           batch.ignored += 1;
           continue;
         }
         const child = [...parts, name];
         const relativePath = child.join('/');
-        const entry = await source.stat(source.join(sourceRoot, ...child));
+        const entry = item.entry ?? await source.stat(source.join(sourceRoot, ...child));
         if (!entry || entry.kind === 'other') {
           batch.ignored += 1;
           continue;
@@ -153,7 +165,25 @@ export class SftpBatches {
         const foldedName = windowsTarget ? name.toLowerCase() : name;
         if (folded.has(foldedName)) throw new AppError('INVALID_ARGUMENT', 'Batch source names collide on the destination filesystem');
         folded.add(foldedName);
-        const existing = targetDirectoryExists ? await target.stat(target.join(targetRoot, ...child)) : undefined;
+        let existing: BatchEntry | undefined;
+        if (targetEntries) {
+          // A present-but-unreliable value, or a missing key after the index was
+          // truncated, falls back to lstat.
+          if (targetFolded) {
+            const hit = targetFolded.get(foldedName);
+            if (hit) {
+              existing = !hit.ambiguous && hit.entry ? hit.entry : await target.stat(target.join(targetRoot, ...child));
+            } else if (targetIndex?.truncated) {
+              existing = await target.stat(target.join(targetRoot, ...child));
+            }
+          } else if (targetEntries.has(name)) {
+            existing = targetEntries.get(name) ?? await target.stat(target.join(targetRoot, ...child));
+          } else if (targetIndex?.truncated) {
+            existing = await target.stat(target.join(targetRoot, ...child));
+          }
+        } else if (targetDirectoryExists) {
+          existing = await target.stat(target.join(targetRoot, ...child));
+        }
         if (entry.kind === 'directory') {
           if (existing && existing.kind !== 'directory') {
             throw new AppError('INVALID_ARGUMENT', 'Batch destination contains a conflicting directory path');
@@ -166,7 +196,7 @@ export class SftpBatches {
           }
           const skip = existing && (existing.kind !== 'file' || !options.overwrite);
           batch.items.push({ relativePath, parts: child, version: entry.version, state: skip ? 'skipped' : 'pending',
-            ...(skip ? { reason: existing.kind === 'file' ? 'TARGET_EXISTS' : 'TARGET_TYPE_CONFLICT' } : {}),
+            ...(skip ? { reason: existing?.kind === 'file' ? 'TARGET_EXISTS' : 'TARGET_TYPE_CONFLICT' } : {}),
             checkpoint: { resumedBytes: 0 },
           });
         }
@@ -185,8 +215,14 @@ export class SftpBatches {
     const nextConnection = connectionId ?? batch.options.connectionId;
     this.checkIdentity(batch, nextConnection);
     const items = batch.items.filter((item) => item.state === 'pending' ||
-      (retry && (item.state === 'failed' || item.state === 'interrupted' || item.state === 'unknown') && item.error?.code !== 'SOURCE_CHANGED'));
-    if (retry && restart) for (const item of items) item.state = 'pending';
+      (retry && (
+        ((item.state === 'failed' || item.state === 'interrupted' || item.state === 'unknown') &&
+          item.error?.code !== 'SOURCE_CHANGED') ||
+        // A confirmed publish may still have a leftover temp file. Retrying such
+        // an item only removes that file and never rewrites the target.
+        (item.state === 'completed' && item.checkpoint.partial !== undefined &&
+          !isResumableCheckpoint(item.checkpoint.partial))
+      )))
     if (retry && items.length === 0) throw new AppError('INVALID_ARGUMENT', 'Batch has no retryable items');
     batch.options.connectionId = nextConnection;
     batch.state = 'running';
@@ -198,10 +234,29 @@ export class SftpBatches {
   }
 
   private async run(batch: Batch, items: BatchItem[], restart: boolean, signal: AbortSignal): Promise<void> {
-    const upload = batch.options.direction === 'upload';
     try {
       for (const item of items) {
         if (signal.aborted) break;
+        const cleanupOnly = item.checkpoint.partial !== undefined && !isResumableCheckpoint(item.checkpoint.partial);
+        // Confirmed publishes remain completed even if their temporary file
+        // needs multiple cleanup attempts, including with restart=true.
+        if (cleanupOnly) {
+          try {
+            await this.removePartial(batch, item, signal);
+            item.checkpoint.resumedBytes = 0;
+            delete item.error;
+          } catch (error) {
+            item.error = toToolError(error);
+            if (item.state !== 'completed') item.state = 'interrupted';
+            if (['CONNECTION_LOST', 'CONNECTION_NOT_FOUND'].includes(item.error.code)) break;
+            continue;
+          }
+          // A completed item already has a content outcome; only its leftover temp
+          // needed cleanup. Anything else continues from zero in this run.
+          if (item.state === 'completed') continue;
+          item.state = 'pending';
+          delete item.error;
+        }
         let job: ReturnType<TransferManager['start']> | undefined;
         let progress: Parameters<SftpService['transfer']>[2] | undefined;
         try {
@@ -287,6 +342,8 @@ export class SftpBatches {
         relativePath: item.relativePath, size: item.version.size,
         mtime: new Date(item.version.mtime * (item.version.localIdentity ? 1 : 1_000)).toISOString(),
         state: item.state, reason: item.reason, checkpointBytes: item.checkpoint.partial?.bytes ?? 0,
+        checkpointKind: item.checkpoint.partial === undefined ? null
+          : isResumableCheckpoint(item.checkpoint.partial) ? 'resumable' : 'cleanup',
         partialRetained: item.checkpoint.partial !== undefined, resumedBytes: item.checkpoint.resumedBytes,
         sha256: item.result?.sha256, error: item.error,
       })),
@@ -303,19 +360,42 @@ export class SftpBatches {
     return this.status(id, 0, 10);
   }
 
-  async discard(id: string, connectionId: string | undefined, signal: AbortSignal) {
+  async discard(id: string, connectionId: string | undefined, signal: AbortSignal, force = false) {
     const batch = this.get(id);
     if (batch.controller || batch.discarding) throw new AppError('INVALID_ARGUMENT', 'Wait for the batch to finish before discarding it');
+    let remoteCleanupAvailable = true;
     if (batch.options.direction === 'upload' && batch.items.some((item) => item.checkpoint.partial)) {
       const cleanupConnection = connectionId ?? batch.options.connectionId;
-      this.checkIdentity(batch, cleanupConnection);
-      batch.options.connectionId = cleanupConnection;
+      try {
+        this.checkIdentity(batch, cleanupConnection);
+        batch.options.connectionId = cleanupConnection;
+      } catch (error) {
+        if (!force || (error instanceof AppError && error.code === 'INVALID_ARGUMENT')) throw error;
+        remoteCleanupAvailable = false;
+      }
     }
     batch.discarding = true;
+    let uncleanedPartials = 0;
     try {
-      for (const item of batch.items) await this.removePartial(batch, item, signal);
+      for (const item of batch.items) {
+        if (!item.checkpoint.partial) continue;
+        if (batch.options.direction === 'upload' && !remoteCleanupAvailable) {
+          uncleanedPartials += 1;
+          continue;
+        }
+        try {
+          await this.removePartial(batch, item, signal);
+        } catch (error) {
+          if (!force) throw error;
+          uncleanedPartials += 1;
+        }
+      }
       this.batches.delete(id);
-      return { batchId: id, discarded: true };
+      return {
+        batchId: id,
+        discarded: true,
+        ...(uncleanedPartials > 0 ? { uncleanedPartials } : {}),
+      };
     } finally { delete batch.discarding; }
   }
 

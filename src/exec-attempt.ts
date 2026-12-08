@@ -2,17 +2,18 @@
  * 单次 exec attempt：把“派发前失败”和“派发后结果未知”分开。
  *
  * - 阶段：validating → opening_channel → dispatched → receiving_output → exit_confirmed
- * - opening_channel 失败时远端尚未收到 exec 请求，可按策略有界重试（主机密钥/认证不会降级）。
+ * - 仅当远端明确拒绝打开会话通道时，才能确认 exec 请求尚未发送。
  * - 一旦派发，通道关闭但未收到 exit-status 时结果记为 unknown，绝不自动重放。
+ * - 执行时限从申请通道起计时，超时/取消后最多等待一个有限宽限期再强制收尾，
+ *   保证终态只写一次、槽位一定回收。
  */
 
-import type { ClientChannel } from 'ssh2';
 import { StringDecoder } from 'node:string_decoder';
 import type { ConnectionManager } from './connection-manager.js';
 import { AppError } from './errors.js';
 import type { Logger } from './logger.js';
 import { OffsetBuffer } from './offset-buffer.js';
-import { openExecChannel, type ExecChannelHandle } from './ssh-exec.js';
+import { openExecChannelWithRetry, waitForExecCompletion } from './ssh-exec.js';
 
 export type ExecOutcome = 'succeeded' | 'failed' | 'timed_out' | 'unknown' | 'cancelled';
 export type RetryPolicy = 'never' | 'before-dispatch' | 'idempotent-once';
@@ -24,7 +25,9 @@ export interface AttemptRequest {
   timeoutMs: number;
   maxBytesPerStream: number;
   retry: RetryPolicy;
+  /** 原始步骤 ID；批次 ID 单独通过 batchId 记录，避免拼接后超过诊断字段上限。 */
   label: string;
+  batchId?: string;
   signal?: AbortSignal;
 }
 
@@ -57,66 +60,23 @@ function validate(request: AttemptRequest): void {
   }
 }
 
-/**
- * 跑一次 attempt。opening_channel 失败时的重试由此函数内部完成（遵循 retry 策略），
- * 返回结果里 attempt 表示实际使用的尝试序号。
- */
+/** Run one command, optionally retrying a confirmed pre-dispatch rejection. */
 export async function runExecAttempt(
   manager: ConnectionManager,
   logger: Logger,
   request: AttemptRequest,
 ): Promise<AttemptResult> {
   validate(request);
-
-  let attempt = 0;
-  let lastOpenError: unknown;
-  const maxAttempts = request.retry === 'never' ? 1 : 2;
-  for (; attempt < maxAttempts; attempt += 1) {
-    if (request.signal?.aborted) throw request.signal.reason;
-    try {
-      return await attemptOnce(manager, logger, request, attempt + 1);
-    } catch (error) {
-      const dispatched = (error as { dispatched?: boolean }).dispatched === true;
-      if (dispatched || attempt + 1 >= maxAttempts) throw error;
-      lastOpenError = error;
-      if (error instanceof AppError && error.code !== 'CONNECTION_LOST' && error.code !== 'CONNECTION_NOT_FOUND') {
-        throw error;
-      }
-      logger.warn('ssh.connection.retry', {
-        connection: request.connectionId.slice(0, 10),
-        attempt: attempt + 1,
-        phase: 'opening_channel',
-        code: (error as AppError).code ?? 'UNKNOWN',
-      });
-    }
-  }
-  throw lastOpenError;
-}
-
-async function attemptOnce(
-  manager: ConnectionManager,
-  logger: Logger,
-  request: AttemptRequest,
-  attempt: number,
-): Promise<AttemptResult> {
   const startedAt = Date.now();
-  let phase: AttemptPhase = 'opening_channel';
-
-  let handle: ExecChannelHandle;
-  try {
-    handle = await openExecChannel(manager, request.connectionId, request.command, request.label);
-  } catch (error) {
-    // 未派发：允许上层决定是否重试，因此标记 dispatched=false。
-    throw Object.assign(error instanceof Error ? error : new AppError('CONNECTION_LOST', request.label), {
-      dispatched: false,
-    });
-  }
-
-  phase = 'dispatched';
+  const deadlineAt = startedAt + request.timeoutMs;
+  const { handle, attempt } = await openExecChannelWithRetry(manager, request.connectionId, request.command,
+    request.label, logger, request.retry === 'never' ? 'never' : 'before-dispatch', request.signal, deadlineAt);
+  let phase: AttemptPhase = 'dispatched';
   logger.info('ssh.exec.dispatch', {
     connection: request.connectionId.slice(0, 10),
     attempt,
     step: request.label,
+    ...(request.batchId ? { batchId: request.batchId } : {}),
   });
 
   const { channel } = handle;
@@ -124,57 +84,20 @@ async function attemptOnce(
   const stderr = new OffsetBuffer(request.maxBytesPerStream);
   const stdoutDecoder = new StringDecoder('utf8');
   const stderrDecoder = new StringDecoder('utf8');
-
-  channel.on('data', (chunk: Buffer) => {
+  const onStdout = (chunk: Buffer): void => {
     phase = 'receiving_output';
     stdout.push(stdoutDecoder.write(chunk));
-  });
-  channel.stderr.on('data', (chunk: Buffer) => {
+  };
+  const onStderr = (chunk: Buffer): void => {
     phase = 'receiving_output';
     stderr.push(stderrDecoder.write(chunk));
-  });
-
-  let timedOut = false;
-  let cancelled = false;
-  let closedEarly = false;
-
-  const timer = setTimeout(() => {
-    timedOut = true;
-    safeClose(channel);
-    setTimeout(() => undefined, 1_000).unref?.();
-  }, request.timeoutMs);
-  timer.unref?.();
-
-  const onAbort = () => {
-    cancelled = true;
-    safeClose(channel);
   };
-  request.signal?.addEventListener('abort', onAbort, { once: true });
-
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = (): void => {
-      if (settled) return;
-      settled = true;
-      resolve();
-    };
-    void handle.closed.then(() => {
-      closedEarly = handle.exited().code === null && handle.exited().signal === null;
-      finish();
-    });
-    channel.on('error', () => {
-      closedEarly = true;
-      finish();
-    });
-    void handle.exitSignal.then(() => {
-      const grace = setTimeout(finish, 300);
-      grace.unref?.();
-    });
-    if (request.signal?.aborted) finish();
-  });
-
-  clearTimeout(timer);
-  request.signal?.removeEventListener('abort', onAbort);
+  channel.on('data', onStdout);
+  channel.stderr.on('data', onStderr);
+  const { timedOut, cancelled, closedConfirmed } = await waitForExecCompletion(
+    manager, request.connectionId, handle, deadlineAt, request.signal);
+  channel.off('data', onStdout);
+  channel.stderr.off('data', onStderr);
 
   const stdoutTail = stdoutDecoder.end();
   const stderrTail = stderrDecoder.end();
@@ -203,14 +126,25 @@ async function attemptOnce(
   };
 
   if (cancelled) {
-    return { ...base, outcome: 'cancelled', errorCode: 'TRANSFER_CANCELLED', note: 'Attempt was cancelled.' };
+    return {
+      ...base,
+      outcome: 'cancelled',
+      errorCode: 'TRANSFER_CANCELLED',
+      note: exitConfirmed
+        ? 'Attempt was cancelled; the remote process reported exit after the TERM request, but descendants are not guaranteed to have stopped.'
+        : 'Attempt was cancelled; closing the local channel does not confirm that the remote process stopped.',
+    };
   }
   if (timedOut) {
     return {
       ...base,
       outcome: 'timed_out',
       errorCode: 'EXEC_TIMEOUT',
-      note: 'Timeout reached; the channel was closed and the remote process state is unconfirmed.',
+      note: exitConfirmed
+        ? 'Timeout reached; the remote process reported exit after the TERM request, but descendants are not guaranteed to have stopped.'
+        : !closedConfirmed
+          ? 'Timeout reached; the channel did not confirm closure and the connection was closed. The remote process state is unconfirmed.'
+          : 'Timeout reached; the channel was closed and the remote process state is unconfirmed.',
     };
   }
   if (exitConfirmed) {
@@ -225,6 +159,7 @@ async function attemptOnce(
     connection: request.connectionId.slice(0, 10),
     attempt,
     step: request.label,
+    ...(request.batchId ? { batchId: request.batchId } : {}),
     bytesTransferred: base.stdoutBytes + base.stderrBytes,
   });
   return {
@@ -232,17 +167,9 @@ async function attemptOnce(
     outcome: 'unknown',
     errorCode: 'COMMAND_RESULT_UNKNOWN',
     note: connectionReady
-      ? closedEarly
+      ? closedConfirmed
         ? 'Channel closed without an exit status; the command result is unknown and was not replayed.'
         : 'No exit status was received; the command result is unknown and was not replayed.'
       : 'SSH connection was lost after the command was dispatched; the result is unknown and was not replayed.',
   };
-}
-
-function safeClose(channel: ClientChannel): void {
-  try {
-    channel.close();
-  } catch {
-    // 忽略
-  }
 }

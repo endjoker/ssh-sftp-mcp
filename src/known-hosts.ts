@@ -13,6 +13,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { ServerHostKeyAlgorithm } from 'ssh2';
 import { AppError } from './errors.js';
 
 export type KnownHostsVerdict =
@@ -105,6 +106,46 @@ function parseLines(content: string): HostLine[] {
   return result;
 }
 
+function hostLookupNames(host: string, port: number): string[] {
+  return port === 22 ? [host, `[${host}]:22`] : [`[${host}]:${port}`];
+}
+
+/** Host-key algorithms offered to the server; legacy ssh-rsa (SHA-1) is excluded. */
+export const ALLOWED_HOST_KEY_ALGORITHMS: readonly ServerHostKeyAlgorithm[] = [
+  'ssh-ed25519',
+  'ecdsa-sha2-nistp256',
+  'ecdsa-sha2-nistp384',
+  'ecdsa-sha2-nistp521',
+  'rsa-sha2-512',
+  'rsa-sha2-256',
+];
+const ALLOWED_HOST_KEY_SET: ReadonlySet<string> = new Set(ALLOWED_HOST_KEY_ALGORITHMS);
+
+/**
+ * Prefer the key types actually recorded for this host. An ssh-rsa record maps
+ * to the SHA-2 RSA signature algorithms while still matching the stored
+ * ssh-rsa public-key blob.
+ */
+export function preferredHostKeyAlgorithms(content: string, host: string, port: number): ServerHostKeyAlgorithm[] {
+  const lookupNames = hostLookupNames(host, port);
+  const preferred: ServerHostKeyAlgorithm[] = [];
+  const add = (algorithm: ServerHostKeyAlgorithm): void => {
+    if (preferred.includes(algorithm)) return;
+    preferred.push(algorithm);
+  };
+  for (const entry of parseLines(content)) {
+    if (entry.marker !== undefined) continue;
+    if (!lineMatchesHost(entry.patterns, lookupNames)) continue;
+    if (entry.keyType === 'ssh-rsa') {
+      add('rsa-sha2-512');
+      add('rsa-sha2-256');
+    } else if (ALLOWED_HOST_KEY_SET.has(entry.keyType)) {
+      add(entry.keyType as ServerHostKeyAlgorithm);
+    }
+  }
+  return preferred;
+}
+
 function lineMatchesHost(patterns: string[], lookupNames: string[]): boolean {
   let positive = false;
   for (const pattern of patterns) {
@@ -133,7 +174,7 @@ export function verifyHostKey(
   port: number,
   keyBlob: Buffer,
 ): KnownHostsVerdict {
-  const lookupNames = port === 22 ? [host, `[${host}]:22`] : [`[${host}]:${port}`];
+  const lookupNames = hostLookupNames(host, port);
   const keyType = keyTypeOf(keyBlob);
   const keyBase64 = keyBlob.toString('base64');
 
@@ -173,28 +214,42 @@ export function verifyHostKey(
 }
 
 /** 校验结果 → 面向调用方的错误（不含密钥内容）。 */
-export function verdictToError(verdict: KnownHostsVerdict, host: string, port: number, knownHostsPath: string): AppError {
+export function verdictToError(
+  verdict: KnownHostsVerdict,
+  host: string,
+  port: number,
+  knownHostsPath: string,
+  offeredFingerprint?: string,
+): AppError {
   const target = port === 22 ? host : `${host}:${port}`;
+  const offered = offeredFingerprint
+    ? `本次对端出示 ${offeredFingerprint}（待独立核验）`
+    : '';
+  const details = (line?: number) => ({
+    ...(line !== undefined ? { knownHostsLine: line } : {}),
+    ...(offeredFingerprint ? { serverFingerprint: offeredFingerprint } : {}),
+  });
   switch (verdict.result) {
     case 'key-mismatch':
-      return new AppError('HOST_KEY_NOT_TRUSTED', `主机密钥与 known_hosts 记录不一致：${target}`, {
+      return new AppError('HOST_KEY_NOT_TRUSTED', `主机密钥与 known_hosts 记录不一致：${target}${offered ? `；${offered}` : ''}`, {
         hint: `可能是中间人攻击或服务器更换了密钥。请通过独立可信渠道核验指纹后再更新 ${knownHostsPath}。`,
-        details: { knownHostsLine: verdict.line },
+        details: details(verdict.line),
       });
     case 'revoked':
-      return new AppError('HOST_KEY_NOT_TRUSTED', `主机密钥在 known_hosts 中被标记为 @revoked：${target}`, {
+      return new AppError('HOST_KEY_NOT_TRUSTED', `主机密钥在 known_hosts 中被标记为 @revoked：${target}${offered ? `；${offered}` : ''}`, {
         hint: '该密钥已被声明撤销，拒绝连接。',
-        details: { knownHostsLine: verdict.line },
+        details: details(verdict.line),
       });
     case 'ca-unsupported':
-      return new AppError('HOST_KEY_NOT_TRUSTED', `known_hosts 中的 @cert-authority 记录需要证书校验，首版不支持：${target}`, {
+      return new AppError('HOST_KEY_NOT_TRUSTED', `known_hosts 中的 @cert-authority 记录需要证书校验，首版不支持：${target}${offered ? `；${offered}` : ''}`, {
         hint: '请改用显式主机公钥条目，或等待该能力实现。',
-        details: { knownHostsLine: verdict.line },
+        details: details(verdict.line),
       });
     case 'unknown':
     default:
-      return new AppError('HOST_KEY_NOT_TRUSTED', `目标主机不在 known_hosts 中：${target}`, {
+      return new AppError('HOST_KEY_NOT_TRUSTED', `目标主机不在 known_hosts 中：${target}${offered ? `；${offered}` : ''}`, {
         hint: `不会自动信任首次连接。请通过独立可信渠道核验服务器指纹后写入 ${knownHostsPath}。`,
+        details: details(),
       });
   }
 }

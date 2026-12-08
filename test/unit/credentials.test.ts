@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../../src/config.js';
-import { resolveAuth } from '../../src/credentials.js';
+import {
+  OPENSSH_AGENT_PIPE, resolveAuth, windowsOpenSshAgentAvailable,
+} from '../../src/credentials.js';
 import { AppError } from '../../src/errors.js';
 
 const baseConfig = loadConfig({});
@@ -65,6 +67,15 @@ test('keyPath：读取私钥并拒绝不存在的路径', () => {
   assert.equal(resolved.authType, 'keyPath');
   assert.ok(Buffer.isBuffer(resolved.ssh.privateKey));
 
+  const originalHome = os.homedir;
+  (os as { homedir: () => string }).homedir = () => dir;
+  try {
+    const viaHome = resolveAuth({ type: 'keyPath', keyPath: '~/id_test' }, baseConfig, {});
+    assert.deepEqual(viaHome.ssh.privateKey, fs.readFileSync(keyPath));
+  } finally {
+    (os as { homedir: () => string }).homedir = originalHome;
+  }
+
   assert.throws(
     () => resolveAuth({ type: 'keyPath', keyPath: path.join(dir, 'missing') }, baseConfig, {}),
     isAppError('AUTH_FAILED'),
@@ -90,15 +101,26 @@ test('keyPath：口令只从环境变量读取，缺失即失败', () => {
   );
 });
 
-test('agent：无 SSH_AUTH_SOCK 时按平台处理', () => {
+test('agent：显式 SSH_AUTH_SOCK 优先', () => {
+  const resolved = resolveAuth({ type: 'agent' }, baseConfig, { SSH_AUTH_SOCK: '/tmp/agent.sock' });
+  assert.equal(resolved.ssh.agent, '/tmp/agent.sock');
+});
+
+test('agent：无 SSH_AUTH_SOCK 时按平台处理', async () => {
   const previous = process.env['SSH_AUTH_SOCK'];
   delete process.env['SSH_AUTH_SOCK'];
   try {
     if (process.platform === 'win32') {
+      // Sync parsing without the probe defaults to Pageant; the connection
+      // path passes the async named-pipe probe result explicitly.
       const resolved = resolveAuth({ type: 'agent' }, baseConfig, {});
       assert.equal(resolved.ssh.agent, 'pageant');
+      const available = await windowsOpenSshAgentAvailable();
+      const probed = resolveAuth({ type: 'agent' }, baseConfig, {}, { windowsOpenSshAgent: available });
+      assert.equal(probed.ssh.agent, available ? OPENSSH_AGENT_PIPE : 'pageant');
     } else {
       assert.throws(() => resolveAuth({ type: 'agent' }, baseConfig, {}), isAppError('AUTH_FAILED'));
+      assert.equal(await windowsOpenSshAgentAvailable(), false);
     }
   } finally {
     if (previous !== undefined) process.env['SSH_AUTH_SOCK'] = previous;

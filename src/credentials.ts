@@ -7,8 +7,10 @@
  */
 
 import fs from 'node:fs';
+import net from 'node:net';
 import { AppError } from './errors.js';
 import type { Config } from './config.js';
+import { expandHomePath } from './safe-path.js';
 
 export type AuthInput =
   | { type: 'keyPath'; keyPath: string; passphraseEnv?: string }
@@ -28,6 +30,40 @@ export interface ResolvedAuth {
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** Windows OpenSSH 自带 agent 的命名管道。 */
+export const OPENSSH_AGENT_PIPE = '\\\\.\\pipe\\openssh-ssh-agent';
+
+/**
+ * Short local probe: connecting to the named pipe succeeds only while the
+ * Windows OpenSSH agent is listening. The socket is closed immediately; no
+ * authentication material is sent.
+ */
+export function windowsOpenSshAgentAvailable(timeoutMs = 250): Promise<boolean> {
+  if (process.platform !== 'win32') return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let socket: net.Socket | undefined;
+    const finish = (available: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      socket?.destroy();
+      resolve(available);
+    };
+    try {
+      socket = net.connect(OPENSSH_AGENT_PIPE);
+    } catch {
+      finish(false);
+      return;
+    }
+    timer = setTimeout(() => finish(false), timeoutMs);
+    timer.unref?.();
+    socket.once('connect', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
 function requireEnvSecret(envName: string, env: NodeJS.ProcessEnv, purpose: string): string {
   if (!ENV_NAME.test(envName)) {
     throw new AppError('INVALID_ARGUMENT', `${purpose} 的环境变量名不合法`);
@@ -41,13 +77,23 @@ function requireEnvSecret(envName: string, env: NodeJS.ProcessEnv, purpose: stri
   return value;
 }
 
-export function resolveAuth(auth: AuthInput, config: Config, env: NodeJS.ProcessEnv = process.env): ResolvedAuth {
+export interface AuthResolveOptions {
+  /** Result of the async Windows named-pipe probe; ignored on other platforms. */
+  windowsOpenSshAgent?: boolean;
+}
+
+export function resolveAuth(
+  auth: AuthInput,
+  config: Config,
+  env: NodeJS.ProcessEnv = process.env,
+  options: AuthResolveOptions = {},
+): ResolvedAuth {
   switch (auth.type) {
     case 'keyPath': {
       if (typeof auth.keyPath !== 'string' || auth.keyPath.trim() === '') {
         throw new AppError('INVALID_ARGUMENT', 'keyPath 不能为空');
       }
-      const keyPath = auth.keyPath.trim();
+      const keyPath = expandHomePath(auth.keyPath.trim());
       let privateKey: Buffer;
       try {
         privateKey = fs.readFileSync(keyPath);
@@ -81,8 +127,12 @@ export function resolveAuth(auth: AuthInput, config: Config, env: NodeJS.Process
         return { authType: 'agent', ssh: { agent: socket } };
       }
       if (process.platform === 'win32') {
-        // ssh2 支持 Pageant 的命名管道；Windows OpenSSH agent 需先设置 SSH_AUTH_SOCK。
-        return { authType: 'agent', ssh: { agent: 'pageant' } };
+        // Explicit SSH_AUTH_SOCK wins (checked above). Otherwise probe the
+        // native OpenSSH agent pipe before falling back to Pageant.
+        return {
+          authType: 'agent',
+          ssh: { agent: options.windowsOpenSshAgent === true ? OPENSSH_AGENT_PIPE : 'pageant' },
+        };
       }
       throw new AppError('AUTH_FAILED', '未检测到 SSH Agent（SSH_AUTH_SOCK 未设置）', {
         hint: '先启动 ssh-agent 并加载密钥，或改用 keyPath 认证。服务不会静默回退到密码认证。',

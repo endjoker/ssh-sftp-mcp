@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { loadConfig } from '../../src/config.js';
 import { ConfigError } from '../../src/errors.js';
@@ -19,8 +21,16 @@ test('默认配置符合设计文档', () => {
   assert.equal(config.maxOutputBytes, 1_048_576);
   assert.equal(config.transferTimeoutMs, 3_600_000);
   assert.equal(config.transferRateLimitBps, 0);
+  assert.equal(config.readTextTimeoutMs, 15_000);
   assert.equal(config.logLevel, 'warn');
   assert.equal(config.knownHostsPath, undefined);
+});
+
+test('known_hosts 路径展开本机家目录前缀', () => {
+  assert.equal(loadConfig({ SSH_MCP_KNOWN_HOSTS: '~/.ssh/known_hosts' }).knownHostsPath,
+    path.join(os.homedir(), '.ssh', 'known_hosts'));
+  assert.equal(loadConfig({ SSH_MCP_KNOWN_HOSTS: '~\\.ssh\\known_hosts' }).knownHostsPath,
+    path.join(os.homedir(), '.ssh', 'known_hosts'));
 });
 
 test('环境变量覆盖数值与布尔值', () => {

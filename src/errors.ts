@@ -65,32 +65,43 @@ export class ConfigError extends Error {
   }
 }
 
-const KNOWN_CODES = new Set<string>([
-  'INVALID_ARGUMENT',
-  'HOST_KEY_NOT_TRUSTED',
-  'AUTH_FAILED',
-  'CONNECT_TIMEOUT',
-  'CONNECTION_NOT_FOUND',
-  'CONNECTION_LOST',
-  'LIMIT_EXCEEDED',
-  'EXEC_TIMEOUT',
-  'OUTPUT_LIMIT',
-  'TASK_NOT_FOUND',
-  'FILE_NOT_FOUND',
-  'FILE_EXISTS',
-  'LOCAL_IO_ERROR',
-  'SFTP_UNSUPPORTED',
-  'TRANSFER_FAILED',
-  'SOURCE_CHANGED',
-  'BATCH_NOT_FOUND',
-  'TRANSFER_NOT_FOUND',
-  'TRANSFER_CANCELLED',
-  'TRANSFER_TIMEOUT',
-  'CANCEL_UNCONFIRMED',
-  'ATOMIC_NO_OVERWRITE_UNSUPPORTED',
-  'CONFIG_ERROR',
-  'INTERNAL_ERROR',
-]);
+/**
+ * Single source of truth for the string parser. A mapped type forces every
+ * ErrorCode member to appear here, so adding a code cannot silently break
+ * plain `Error('CODE: message')` handling.
+ */
+const KNOWN_CODES: Readonly<{ [K in ErrorCode]: true }> = {
+  INVALID_ARGUMENT: true,
+  HOST_KEY_NOT_TRUSTED: true,
+  AUTH_FAILED: true,
+  CONNECT_TIMEOUT: true,
+  CONNECTION_NOT_FOUND: true,
+  CONNECTION_LOST: true,
+  LIMIT_EXCEEDED: true,
+  EXEC_TIMEOUT: true,
+  OUTPUT_LIMIT: true,
+  TASK_NOT_FOUND: true,
+  FILE_NOT_FOUND: true,
+  FILE_EXISTS: true,
+  LOCAL_IO_ERROR: true,
+  SFTP_UNSUPPORTED: true,
+  TRANSFER_FAILED: true,
+  SOURCE_CHANGED: true,
+  BATCH_NOT_FOUND: true,
+  COMMAND_RESULT_UNKNOWN: true,
+  RETRY_NOT_ALLOWED: true,
+  TRANSFER_NOT_FOUND: true,
+  TRANSFER_CANCELLED: true,
+  TRANSFER_TIMEOUT: true,
+  CANCEL_UNCONFIRMED: true,
+  ATOMIC_NO_OVERWRITE_UNSUPPORTED: true,
+  CONFIG_ERROR: true,
+  INTERNAL_ERROR: true,
+};
+
+function isKnownCode(value: string): value is ErrorCode {
+  return Object.hasOwn(KNOWN_CODES, value);
+}
 
 /**
  * 把任意抛出物归一为 { code, message }。
@@ -102,7 +113,7 @@ export function toToolError(error: unknown): { code: ErrorCode; message: string;
   }
   const raw = error instanceof Error ? error.message : String(error);
   const match = /^([A-Z][A-Z0-9_]+):\s*(.*)$/.exec(raw);
-  if (match && KNOWN_CODES.has(match[1] ?? '')) {
+  if (match && isKnownCode(match[1] ?? '')) {
     return { code: match[1] as ErrorCode, message: match[2] ?? '' };
   }
   return { code: 'INTERNAL_ERROR', message: '内部错误；细节已写入服务端 stderr 日志。' };

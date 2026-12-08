@@ -8,7 +8,6 @@
  * - 输出按字节偏移分页，缓冲上限之外从前部回收并报告缺口。
  */
 
-import type { ClientChannel } from 'ssh2';
 import { StringDecoder } from 'node:string_decoder';
 import crypto from 'node:crypto';
 import type { Config } from './config.js';
@@ -16,7 +15,7 @@ import type { ConnectionManager } from './connection-manager.js';
 import { AppError } from './errors.js';
 import type { Logger } from './logger.js';
 import { OffsetBuffer } from './offset-buffer.js';
-import { openExecChannel, type ExecChannelHandle } from './ssh-exec.js';
+import { monitorExecChannel, openExecChannel } from './ssh-exec.js';
 
 export type TaskState =
   | 'running'
@@ -76,9 +75,11 @@ interface Task {
   note?: string;
   stdout: OffsetBuffer;
   stderr: OffsetBuffer;
-  handle?: ExecChannelHandle;
-  channel?: ClientChannel;
-  releaseChannel: (() => void) | undefined;
+  closeConfirmed: boolean;
+  stop?: () => void;
+  finish?: (confirmed: boolean) => void;
+  completion?: Promise<void>;
+  expiryNote?: string;
   execTimer?: NodeJS.Timeout;
   lifetimeTimer?: NodeJS.Timeout;
   cleanupTimer?: NodeJS.Timeout;
@@ -116,7 +117,7 @@ export class TaskManager {
     return count;
   }
 
-  async start(connectionId: string, command: string, timeoutMs: number): Promise<TaskSummary> {
+  async start(connectionId: string, command: string, timeoutMs: number, signal?: AbortSignal): Promise<TaskSummary> {
     if (this.shutdownFlag) {
       throw new AppError('INTERNAL_ERROR', '服务正在关闭，不再接受新任务');
     }
@@ -126,7 +127,12 @@ export class TaskManager {
       });
     }
 
-    const handle = await openExecChannel(this.manager, connectionId, command, 'ssh_exec_start');
+    const deadlineAt = Date.now() + timeoutMs;
+    const handle = await openExecChannel(this.manager, connectionId, command, 'ssh_exec_start', {
+      ...(signal ? { signal } : {}),
+      // 启动调用本身也必须有时限；否则 exec 确认丢失会一直占用申请方。
+      deadlineAt,
+    });
     const id = `t_${crypto.randomBytes(16).toString('hex')}`;
     const now = Date.now();
 
@@ -142,9 +148,7 @@ export class TaskManager {
       cancelRequested: false,
       stdout: new OffsetBuffer(this.config.taskOutputBufferBytes),
       stderr: new OffsetBuffer(this.config.taskOutputBufferBytes),
-      handle,
-      channel: handle.channel,
-      releaseChannel: handle.release,
+      closeConfirmed: false,
       closed: false,
     };
     this.tasks.set(id, task);
@@ -152,91 +156,77 @@ export class TaskManager {
     const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
 
-    handle.channel.on('data', (chunk: Buffer) => {
+    const { channel } = handle;
+    const onStdout = (chunk: Buffer): void => {
       task.stdout.push(stdoutDecoder.write(chunk));
       task.updatedAt = Date.now();
-    });
-    // ssh2 的 stderr 是独立可读流。
-    handle.channel.stderr.on('data', (chunk: Buffer) => {
+    };
+    const onStderr = (chunk: Buffer): void => {
       task.stderr.push(stderrDecoder.write(chunk));
       task.updatedAt = Date.now();
-    });
-    handle.channel.on('error', (error: Error) => {
+    };
+    channel.on('data', onStdout);
+    channel.stderr.on('data', onStderr);
+    const lifecycle = monitorExecChannel(this.manager, connectionId, handle, (error) => {
       this.logger.warn('ssh.task.channel_error', { task: id.slice(0, 10), message: error.message });
     });
-    void handle.closed.then(() => this.handleChannelClosed(task, stdoutDecoder, stderrDecoder));
-    // 真实 OpenSSH 在客户端主动 close 后可能只回 exit-status、不回 close；
-    // 收到退出状态后延迟 300ms 收尾，避免任务与通道名额长期悬挂。
-    void handle.exitSignal.then(() => {
-      const timer = setTimeout(
-        () => this.handleChannelClosed(task, stdoutDecoder, stderrDecoder),
-        300,
-      );
-      timer.unref?.();
-    });
+    task.stop = lifecycle.stop;
+    const finish = (confirmed: boolean): void => {
+      if (task.closed) return;
+      channel.off('data', onStdout);
+      channel.stderr.off('data', onStderr);
+      task.stdout.push(stdoutDecoder.end());
+      task.stderr.push(stderrDecoder.end());
+      handle.release();
+      const exit = handle.exited();
+      task.exitCode = exit.code;
+      task.signal = exit.signal;
+      this.finishTask(task, confirmed);
+    };
+    task.finish = finish;
+    task.completion = lifecycle.done.then(finish);
 
-    // 单任务执行时限
-    task.execTimer = setTimeout(() => {
-      if (FINISHED_STATES.has(task.state)) return;
-      task.state = 'expired';
-      task.note = `任务执行时限（${timeoutMs}ms）已到，已关闭通道；远端进程是否终止未确认。`;
-      this.closeChannel(task);
-    }, timeoutMs);
+    const expire = (note: string): void => {
+      const exit = handle.exited();
+      if (task.closed || task.cancelRequested || exit.code !== null || exit.signal !== null) return;
+      task.expiryNote ??= note;
+      lifecycle.stop();
+    };
+    task.execTimer = setTimeout(() => expire(`任务执行时限（${timeoutMs}ms）已到，远端进程是否终止未确认。`),
+      Math.max(0, deadlineAt - Date.now()));
     task.execTimer.unref?.();
-
-    // 任务总存活时限：到时强制关闭并标记 expired
-    task.lifetimeTimer = setTimeout(() => {
-      if (FINISHED_STATES.has(task.state)) return;
-      task.state = 'expired';
-      task.note = `任务存活时限（${this.config.taskMaxLifetimeMs}ms）已到，已关闭通道。`;
-      this.closeChannel(task);
-    }, this.config.taskMaxLifetimeMs);
+    task.lifetimeTimer = setTimeout(() => expire(`任务存活时限（${this.config.taskMaxLifetimeMs}ms）已到，远端进程是否终止未确认。`),
+      this.config.taskMaxLifetimeMs);
     task.lifetimeTimer.unref?.();
 
     this.logger.info('ssh.task.started', { task: id.slice(0, 10), connection: connectionId.slice(0, 10) });
     return this.summary(task);
   }
 
-  private closeChannel(task: Task): void {
-    try {
-      task.channel?.close();
-    } catch {
-      // 忽略
-    }
-  }
-
-  private handleChannelClosed(task: Task, stdoutDecoder: StringDecoder, stderrDecoder: StringDecoder): void {
-    if (task.closed) return;
+  private finishTask(task: Task, confirmed: boolean): void {
     task.closed = true;
-
-    const stdoutTail = stdoutDecoder.end();
-    const stderrTail = stderrDecoder.end();
-    if (stdoutTail !== '') task.stdout.push(stdoutTail);
-    if (stderrTail !== '') task.stderr.push(stderrTail);
-
-    if (task.execTimer) clearTimeout(task.execTimer);
-    if (task.lifetimeTimer) clearTimeout(task.lifetimeTimer);
-
-    const exit = task.handle?.exited() ?? { code: null, signal: null };
-    task.exitCode = exit.code;
-    task.signal = exit.signal;
+    task.closeConfirmed = confirmed;
+    clearTimeout(task.execTimer);
+    clearTimeout(task.lifetimeTimer);
+    delete task.finish;
+    delete task.stop;
+    delete task.completion;
 
     const previous = task.state;
     const connectionState = this.manager.stateOf(task.connectionId);
-    if (previous === 'expired') {
-      // 保留 expired
+    if (task.expiryNote) {
+      task.state = 'expired';
+      task.note = task.expiryNote;
     } else if (previous === 'unknown_after_disconnect') {
-      // 保留断线结论
-    } else if (connectionState !== 'ready') {
-      // 连接已被关闭/断开时，通道关闭不足以确认远端命令的最终状态。
-      task.state = 'unknown_after_disconnect';
-      task.note = 'SSH 连接已关闭，无法确认远端命令是否仍在运行；不会自动重放。';
+      // Preserve the shutdown conclusion.
     } else if (task.exitCode !== null || task.signal !== null) {
-      // 收到可靠远端退出状态（含被信号终止）才算 completed。
       task.state = 'completed';
       if (task.cancelRequested) {
         task.note = '取消后收到远端退出状态；子孙进程是否全部终止仍未确认。';
       }
+    } else if (!confirmed || connectionState !== 'ready') {
+      task.state = 'unknown_after_disconnect';
+      task.note = 'SSH 连接已断开或通道关闭未获确认，无法确认远端命令结果；不会自动重放。';
     } else if (task.cancelRequested) {
       task.state = 'channel_closed';
       task.note = '已关闭本服务持有的 exec channel；远端命令或子孙进程是否终止未确认。';
@@ -247,9 +237,6 @@ export class TaskManager {
 
     task.endedAt = Date.now();
     task.updatedAt = task.endedAt;
-    task.releaseChannel?.();
-    task.releaseChannel = undefined;
-    task.channel = undefined;
 
     this.logger.info('ssh.task.finished', {
       task: task.id.slice(0, 10),
@@ -257,28 +244,15 @@ export class TaskManager {
       exitCode: task.exitCode,
     });
 
-    task.cleanupTimer = setTimeout(() => this.tasks.delete(task.id), 5 * 60_000);
-    task.cleanupTimer.unref?.();
+    if (!this.shutdownFlag) {
+      task.cleanupTimer = setTimeout(() => this.tasks.delete(task.id), 5 * 60_000);
+      task.cleanupTimer.unref?.();
+    }
   }
 
   private handleConnectionLost(connectionId: string): void {
     for (const task of this.tasks.values()) {
-      if (task.connectionId !== connectionId) continue;
-      if (FINISHED_STATES.has(task.state)) continue;
-      task.state = 'unknown_after_disconnect';
-      task.note = 'SSH 连接已断开，无法确认远端命令是否仍在运行；不会自动重放。';
-      task.updatedAt = Date.now();
-      if (!task.closed) {
-        task.closed = true;
-        task.releaseChannel?.();
-        task.releaseChannel = undefined;
-        task.channel = undefined;
-        if (task.execTimer) clearTimeout(task.execTimer);
-        if (task.lifetimeTimer) clearTimeout(task.lifetimeTimer);
-        task.endedAt = Date.now();
-        task.cleanupTimer = setTimeout(() => this.tasks.delete(task.id), 5 * 60_000);
-        task.cleanupTimer.unref?.();
-      }
+      if (task.connectionId === connectionId) task.finish?.(false);
     }
   }
 
@@ -310,43 +284,15 @@ export class TaskManager {
 
   async cancel(taskId: string): Promise<TaskSummary & { channelCloseConfirmed: boolean }> {
     const task = this.get(taskId);
-    if (FINISHED_STATES.has(task.state)) {
-      return { ...this.summary(task), channelCloseConfirmed: task.closed };
-    }
-    task.cancelRequested = true;
-    task.state = 'cancel_requested';
-    task.updatedAt = Date.now();
-    task.note = '已请求关闭 exec channel；等待通道关闭事件确认。';
-    this.closeChannel(task);
-
-    // 等待 close 事件或远端退出状态（最多 2 秒）；不承诺远端进程终止。
-    const confirmed = task.closed
-      ? true
-      : await new Promise<boolean>((resolve) => {
-          const timer = setTimeout(() => resolve(false), 2_000);
-          timer.unref?.();
-          void task.handle?.closed.then(() => {
-            clearTimeout(timer);
-            resolve(true);
-          });
-          void task.handle?.exitSignal.then(() => {
-            clearTimeout(timer);
-            resolve(true);
-          });
-        });
-
-    if (!confirmed && !task.closed) {
-      task.note = '已请求取消，但未在 2 秒内收到通道关闭或远端退出确认；远端状态未知。';
+    if (!task.closed) {
+      task.cancelRequested = true;
+      task.state = 'cancel_requested';
       task.updatedAt = Date.now();
-    } else if (!FINISHED_STATES.has(task.state)) {
-      // 给 finalize 一点时间，让返回值反映终态而不是中间的 cancel_requested。
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 500);
-        timer.unref?.();
-      });
+      task.note = '已请求取消，正在等待 exec channel 关闭。';
+      task.stop?.();
+      await task.completion;
     }
-
-    return { ...this.summary(task), channelCloseConfirmed: confirmed };
+    return { ...this.summary(task), channelCloseConfirmed: task.closeConfirmed };
   }
 
   listActive(): TaskSummary[] {
@@ -380,9 +326,8 @@ export class TaskManager {
       if (!task.closed) {
         task.state = 'unknown_after_disconnect';
         task.note = '服务正在关闭，无法确认远端命令是否仍在运行。';
-        this.closeChannel(task);
-        task.releaseChannel?.();
-        task.releaseChannel = undefined;
+        task.stop?.();
+        task.finish?.(false);
       }
     }
     this.tasks.clear();

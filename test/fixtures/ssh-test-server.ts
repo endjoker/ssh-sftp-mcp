@@ -13,7 +13,7 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import type { ServerChannel, SFTPWrapper } from 'ssh2';
+import type { ServerChannel } from 'ssh2';
 
 // ssh2 是 CJS 且未被 Node 的 ESM 静态分析完整识别（Server/utils 不是命名导出），
 // 这里用 createRequire 拿到完整模块并保留类型。
@@ -38,6 +38,8 @@ export interface TestSshServerOptions {
   floodBytes?: number;
   lineCount?: number;
   readBehavior?: (filename: string) => 'stall' | 'corrupt' | undefined;
+  closeWithoutReply?: (filename: string) => boolean;
+  denyUnlink?: (filename: string) => boolean;
   renameWithoutReply?: (filename: string) => boolean;
 }
 
@@ -48,6 +50,8 @@ export interface TestSshServer {
   hostKeyBlob: Buffer;
   /** 生成该服务端对应的 known_hosts 行。 */
   knownHostsLine(): string;
+  /** SFTP operations observed by this server, for request-count assertions. */
+  requests: string[];
   close(): Promise<void>;
 }
 
@@ -126,6 +130,10 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
   const hostKeyBlob = parsedHostKey.getPublicSSH();
   const hostKeyType = parsedHostKey.type;
 
+  const requests: string[] = [];
+  const record = (operation: string): void => {
+    requests.push(operation);
+  };
   const sockets = new Set<unknown>();
   // 服务器端可能仍持有定时器（例如 test:slow），关闭时必须清理，否则测试进程不退出。
   const timers = new Set<NodeJS.Timeout>();
@@ -159,8 +167,17 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
         const session = accept();
 
         session.on('exec', (acceptExec, _reject, info) => {
-          const stream: ServerChannel = acceptExec();
           const command = (info.command ?? '').trim();
+          if (command === 'test:unacked') {
+            client.end();
+            return;
+          }
+          if (command === 'test:exec-hang') {
+            // Never acknowledge the exec request: the client must time out its
+            // channel-open wait and reclaim the channel slot.
+            return;
+          }
+          const stream: ServerChannel = acceptExec();
           let timer: NodeJS.Timeout | undefined;
           let closed = false;
 
@@ -180,6 +197,9 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           };
 
           switch (command) {
+            case 'test:no-exit-status':
+              stream.end('partial-output\n');
+              break;
             case 'test:echo':
               stream.write('hello-from-remote\n');
               finish(0);
@@ -272,6 +292,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           };
 
           sftp.on('OPEN', (reqid: number, filename: string, flags: number) => {
+            record('open');
             const nodeFlags = flagsToNodeFlags(flags);
             fs.open(filename, nodeFlags, 0o600, (error, fd) => {
               if (error) {
@@ -284,6 +305,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('READ', (reqid: number, handle: Buffer, offset: number, length: number) => {
+            record('read');
             const state = getHandle(handle);
             if (!state || state.kind !== 'file') {
               sftp.status(reqid, STATUS_CODE.FAILURE, 'Invalid handle');
@@ -324,6 +346,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           sftp.on('CLOSE', (reqid: number, handle: Buffer) => {
             const state = getHandle(handle);
             if (state && state.kind === 'file') {
+              if (options.closeWithoutReply?.(state.filename)) return;
               fs.close(state.fd, () => undefined);
             }
             handles.delete(handle.readUInt32BE(0));
@@ -343,6 +366,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('STAT', (reqid: number, target: string) => {
+            record('stat');
             fs.stat(target, (error, stats) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.attrs(reqid, toAttrs(stats));
@@ -350,6 +374,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('LSTAT', (reqid: number, target: string) => {
+            record('lstat');
             fs.lstat(target, (error, stats) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.attrs(reqid, toAttrs(stats));
@@ -369,6 +394,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('OPENDIR', (reqid: number, target: string) => {
+            record('opendir');
             fs.readdir(target, (error, names) => {
               if (error) {
                 sftp.status(reqid, errorCode(error), errorMessage(error));
@@ -389,6 +415,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('READDIR', (reqid: number, handle: Buffer) => {
+            record('readdir');
             const state = getHandle(handle);
             if (!state || state.kind !== 'dir') {
               sftp.status(reqid, STATUS_CODE.FAILURE, 'Invalid handle');
@@ -403,6 +430,11 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('REMOVE', (reqid: number, target: string) => {
+            record('unlink');
+            if (options.denyUnlink?.(target)) {
+              sftp.status(reqid, STATUS_CODE.PERMISSION_DENIED);
+              return;
+            }
             fs.unlink(target, (error) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.status(reqid, STATUS_CODE.OK);
@@ -410,6 +442,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('RENAME', (reqid: number, oldPath: string, newPath: string) => {
+            record('rename');
             fs.rename(oldPath, newPath, (error) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else if (!options.renameWithoutReply?.(newPath)) sftp.status(reqid, STATUS_CODE.OK);
@@ -417,6 +450,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('MKDIR', (reqid: number, target: string) => {
+            record('mkdir');
             fs.mkdir(target, (error) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.status(reqid, STATUS_CODE.OK);
@@ -471,6 +505,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
         hostKeyBlob,
         knownHostsLine: () =>
           `[127.0.0.1]:${address.port} ${hostKeyType} ${hostKeyBlob.toString('base64')}`,
+        requests,
         close: async () => {
           clearAllTimers();
           for (const socket of sockets) {

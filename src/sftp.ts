@@ -10,6 +10,7 @@
  * - 远端路径与本地路径都不做应用层范围限制（决策 3/6），只做语法与对象类型检查。
  */
 
+import { isUtf8 } from 'node:buffer';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -201,15 +202,6 @@ function sftpLstat(sftp: SFTPWrapper, remotePath: string): Promise<Stats> {
   });
 }
 
-function sftpReaddir(sftp: SFTPWrapper, remotePath: string): Promise<FileEntryWithStats[]> {
-  return new Promise((resolve, reject) => {
-    sftp.readdir(remotePath, (error, list) => {
-      if (error) reject(mapSftpError(error, 'readdir', remotePath));
-      else resolve(list);
-    });
-  });
-}
-
 function sftpReadlink(sftp: SFTPWrapper, remotePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     sftp.readlink(remotePath, (error, target) => {
@@ -255,6 +247,129 @@ function sftpUnlink(sftp: SFTPWrapper, remotePath: string): Promise<void> {
   });
 }
 
+/** 打开远端文件或目录句柄；取消/超时后到达的成功回调仍会关闭句柄。 */
+function openSftpHandle(
+  open: (callback: (error: Error | null | undefined, handle: Buffer) => void) => void,
+  onError: (error: unknown) => AppError,
+  signal: AbortSignal,
+  closeLateHandle: (handle: Buffer) => Promise<HandleCloseResult>,
+): Promise<Buffer> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const detach = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      detach();
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    open((error, handle) => {
+      if (settled) {
+        if (!error) void closeLateHandle(handle);
+        return;
+      }
+      settled = true;
+      detach();
+      if (error) reject(onError(error));
+      else resolve(handle);
+    });
+  });
+}
+
+type HandleCloseResult = 'closed' | 'failed' | 'timed_out';
+
+/** Bound the wait even if the server drops the CLOSE response. */
+function closeRemoteHandle(sftp: SFTPWrapper, handle: Buffer, timeoutMs: number): Promise<HandleCloseResult> {
+  return new Promise((resolve) => {
+    const finish = (result: HandleCloseResult): void => {
+      clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish('timed_out'), timeoutMs);
+    try {
+      sftp.close(handle, (error) => finish(error ? 'failed' : 'closed'));
+    } catch {
+      finish('failed');
+    }
+  });
+}
+
+async function readRemoteRange(
+  sftp: SFTPWrapper,
+  handle: Buffer,
+  start: number,
+  wanted: number,
+  signal: AbortSignal,
+): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let position = start;
+  let remaining = wanted;
+  while (remaining > 0) {
+    signal.throwIfAborted();
+    const size = Math.min(65_536, remaining);
+    const buffer = Buffer.allocUnsafe(size);
+    const bytesRead = await abortable(new Promise<number>((resolve, reject) => {
+      sftp.read(handle, buffer, 0, size, position, (error, count) => {
+        if (error) reject(error);
+        else resolve(count);
+      });
+    }), signal);
+    if (!bytesRead) break;
+    chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
+    position += bytesRead;
+    remaining -= bytesRead;
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * 返回 buffer 中“完整 UTF-8 字符前缀”的字节数。
+ * 非法/被截断的序列不会卡住游标：非法首字节按 1 字节替换字符前进，
+ * 末尾不完整的合法序列留给下一次读取。
+ */
+function utf8SequenceLength(lead: number): number {
+  if (lead >= 0xc2 && lead <= 0xdf) return 2;
+  if (lead >= 0xe0 && lead <= 0xef) return 3;
+  if (lead >= 0xf0 && lead <= 0xf4) return 4;
+  return 1;
+}
+
+export function utf8CompletePrefixLength(buffer: Buffer): number {
+  let index = 0;
+  while (index < buffer.length) {
+    const lead = buffer[index]!;
+    const width = utf8SequenceLength(lead);
+    if (width === 1) {
+      index += 1;
+      continue;
+    }
+    let end = index + 1;
+    while (end < Math.min(index + width, buffer.length)) {
+      const byte = buffer[end]!;
+      if (byte < 0x80 || byte > 0xbf) break;
+      if (end === index + 1 && ((lead === 0xe0 && byte < 0xa0) || (lead === 0xed && byte > 0x9f) ||
+        (lead === 0xf0 && byte < 0x90) || (lead === 0xf4 && byte > 0x8f))) break;
+      end += 1;
+    }
+    if (end === buffer.length && end < index + width) break;
+    // Advance over the same valid prefix that Buffer's decoder consumes for a replacement character.
+    index = end;
+  }
+  return index;
+}
+
+/** Advance only when a complete, valid character straddles the requested start. */
+function firstUtf8Boundary(buffer: Buffer, start: number): number {
+  for (let first = start - 1; first >= Math.max(0, start - 3); first -= 1) {
+    const width = utf8SequenceLength(buffer[first]!);
+    const end = first + width;
+    if (end > start && end <= buffer.length && isUtf8(buffer.subarray(first, end))) return end;
+  }
+  return start;
+}
+
 /**
  * 远端发布：
  * - overwrite=false 用 hardlink@openssh.com（目标存在即失败，天然原子）；
@@ -266,14 +381,11 @@ export async function publishRemoteFile(
   tempRemote: string,
   remotePath: string,
   overwrite: boolean,
-  signal?: AbortSignal,
 ): Promise<{ atomicPublish: boolean; overwritten: boolean }> {
-  signal?.throwIfAborted();
   if (!overwrite) {
     try {
       await sftpHardlink(sftp, tempRemote, remotePath);
     } catch (error) {
-      signal?.throwIfAborted();
       if (isSftpAlreadyExists(error) || ((error as { code?: unknown })?.code === 4 &&
         await sftpLstat(sftp, remotePath).then(() => true, () => false))) {
         throw new AppError('FILE_EXISTS', '远端目标已存在且 overwrite=false');
@@ -289,7 +401,7 @@ export async function publishRemoteFile(
       }
       throw mapSftpError(error, '发布远端文件', remotePath);
     }
-    if (!signal) await sftpUnlink(sftp, tempRemote).catch(() => undefined);
+    // 临时文件的清理由调用方（transfer 的 finally）负责，避免同一路径出现两个清理者。
     return { atomicPublish: true, overwritten: false };
   }
 
@@ -302,7 +414,6 @@ export async function publishRemoteFile(
     }
   }
   // 服务器没有 posix-rename：退化为普通 rename，并如实报告非原子。
-  signal?.throwIfAborted();
   await sftpRename(sftp, tempRemote, remotePath);
   return { atomicPublish: false, overwritten: true };
 }
@@ -462,9 +573,26 @@ function assertSourceVersion(expected: SourceVersion, actual: SourceVersion): vo
   }
 }
 
+export interface TransferPartial {
+  path: string;
+  bytes: number;
+  sha256: string;
+  /**
+   * resumable: bytes/sha256 describe a validated prefix that may be resumed.
+   * cleanup: the temporary file must only be deleted; its bytes are not a resume point.
+   * Older records omit kind; zero bytes + empty hash is treated as cleanup.
+   */
+  kind?: 'resumable' | 'cleanup';
+}
+
 export interface TransferCheckpoint {
-  partial?: { path: string; bytes: number; sha256: string };
+  partial?: TransferPartial;
   resumedBytes: number;
+}
+
+/** A record is resumable only when it carries a positive, hashed prefix. */
+export function isResumableCheckpoint(partial: TransferPartial): boolean {
+  return partial.kind !== 'cleanup' && partial.bytes > 0 && partial.sha256 !== '';
 }
 
 export interface TransferParams {
@@ -487,86 +615,188 @@ export class SftpService {
     private readonly logger: Logger,
   ) {}
 
-  async list(connectionId: string, remotePath: string, pageSize: number, cursor?: string, style?: 'posix' | 'windows'): Promise<ListResult> {
+  private async withTimeout<T>(
+    connectionId: string,
+    timeoutMs: number,
+    label: string,
+    requestSignal: AbortSignal | undefined,
+    run: (sftp: SFTPWrapper, signal: AbortSignal, deadlineAt: number, closeHandle: (handle: Buffer, budgetMs?: number) => Promise<HandleCloseResult>) => Promise<T>,
+  ): Promise<T> {
+    const deadlineAt = Date.now() + timeoutMs;
+    let signal: AbortSignal | undefined = requestSignal;
+    try {
+      signal?.throwIfAborted();
+      const openBudgetMs = Math.max(1, deadlineAt - Date.now());
+      const { entry, sftp } = await this.manager.getSftp(connectionId, openBudgetMs, requestSignal);
+      const remainingMs = deadlineAt - Date.now();
+      if (remainingMs <= 0) {
+        throw new AppError('TRANSFER_TIMEOUT', `${label} timed out after ${timeoutMs}ms`);
+      }
+      const timeoutSignal = AbortSignal.timeout(remainingMs);
+      signal = requestSignal ? AbortSignal.any([requestSignal, timeoutSignal]) : timeoutSignal;
+      signal.throwIfAborted();
+      this.manager.touch(entry);
+      const closeHandle = async (handle: Buffer, budgetMs = 2_000): Promise<HandleCloseResult> => {
+        const result = await closeRemoteHandle(sftp, handle, budgetMs);
+        if (result !== 'closed') this.manager.destroyUnresponsive(connectionId, 'SFTP handle close unconfirmed');
+        return result;
+      };
+      return await run(sftp, signal, deadlineAt, closeHandle);
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'TRANSFER_TIMEOUT') throw error;
+      if (signal?.aborted) {
+        const reason = signal.reason as { name?: string } | undefined;
+        if (reason?.name === 'TimeoutError') {
+          throw new AppError('TRANSFER_TIMEOUT', `${label} timed out after ${timeoutMs}ms`);
+        }
+        throw signal.reason instanceof AppError
+          ? signal.reason
+          : new AppError('TRANSFER_CANCELLED', `${label} was cancelled`);
+      }
+      if (error instanceof AppError) throw error;
+      throw new AppError('TRANSFER_FAILED', `${label} failed`, { cause: error });
+    }
+  }
+
+  async list(
+    connectionId: string,
+    remotePath: string,
+    pageSize: number,
+    cursor?: string,
+    style?: 'posix' | 'windows',
+    requestSignal?: AbortSignal,
+  ): Promise<ListResult> {
     const target = assertRemotePath(remotePath, style);
     const size = Math.max(1, Math.min(500, Math.floor(pageSize)));
     const offset = cursor ? decodeCursor(cursor, target) : 0;
 
-    const { entry, sftp } = await this.manager.getSftp(connectionId);
-    this.manager.touch(entry);
+    return this.withTimeout(connectionId, this.config.execTimeoutMs, 'sftp_list', requestSignal, async (sftp, signal, deadlineAt, closeHandle) => {
+      const handle = await openSftpHandle(
+        (cb) => sftp.opendir(target, cb),
+        (error) => mapSftpError(error, 'opendir', target),
+        signal,
+        closeHandle,
+      );
+      const all: FileEntryWithStats[] = [];
+      let readCompleted = false;
+      let closeResult: HandleCloseResult;
+      try {
+        while (true) {
+          signal.throwIfAborted();
+          let batch: FileEntryWithStats[];
+          try {
+            batch = await abortable(new Promise<FileEntryWithStats[]>((resolve, reject) => {
+              sftp.readdir(handle, (error, items) => {
+                if (error) reject(error);
+                else resolve(items);
+              });
+            }), signal);
+          } catch (error) {
+            if ((error as { code?: number })?.code === 1) break;
+            if (signal.aborted) throw error;
+            throw mapSftpError(error, 'readdir', target);
+          }
+          if (!batch.length) break;
+          for (const item of batch) {
+            if (item.filename === '.' || item.filename === '..') continue;
+            all.push(item);
+            if (all.length > MAX_LIST_ENTRIES) {
+              throw new AppError('LIMIT_EXCEEDED', `目录条目数超过实现上限（${MAX_LIST_ENTRIES}）`, {
+                hint: '请改用更具体的子目录，或在远端先用命令筛选。',
+              });
+            }
+          }
+        }
+        readCompleted = true;
+      } finally {
+        const budget = readCompleted ? Math.max(1, Math.min(2_000, deadlineAt - Date.now())) : 2_000;
+        closeResult = await closeHandle(handle, budget);
+      }
+      if (closeResult !== 'closed') {
+        throw new AppError(closeResult === 'timed_out' ? 'TRANSFER_TIMEOUT' : 'TRANSFER_FAILED',
+          'Remote directory handle closure was not confirmed. Reconnect before listing again.');
+      }
+      signal.throwIfAborted();
 
-    const list = await sftpReaddir(sftp, target);
-    const all = list
-      .filter((item) => item.filename !== '.' && item.filename !== '..')
-      .sort((a, b) => (a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0));
+      all.sort((a, b) => (a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0));
+      const page = all.slice(offset, offset + size);
+      const entries: RemoteEntry[] = [];
+      for (const item of page) {
+        entries.push({
+          name: item.filename,
+          type: entryTypeOf(item.attrs),
+          size: item.attrs.size ?? 0,
+          mtime: mtimeIso(item.attrs),
+          mode: formatMode(item.attrs.mode ?? 0),
+        });
+      }
 
-    if (all.length > MAX_LIST_ENTRIES) {
-      throw new AppError('LIMIT_EXCEEDED', `目录条目数超过实现上限（${MAX_LIST_ENTRIES}）`, {
-        hint: '请改用更具体的子目录，或在远端先用命令筛选。',
-      });
-    }
-
-    const page = all.slice(offset, offset + size);
-    const entries: RemoteEntry[] = [];
-    for (const item of page) {
-      entries.push({
-        name: item.filename,
-        type: entryTypeOf(item.attrs),
-        size: item.attrs.size ?? 0,
-        mtime: mtimeIso(item.attrs),
-        mode: formatMode(item.attrs.mode ?? 0),
-      });
-    }
-
-    const nextOffset = offset + page.length;
-    return {
-      remotePath: target,
-      entries,
-      pageSize: size,
-      nextCursor: nextOffset < all.length ? encodeCursor(target, nextOffset) : null,
-      totalEntries: all.length,
-      truncated: false,
-    };
+      const nextOffset = offset + page.length;
+      return {
+        remotePath: target,
+        entries,
+        pageSize: size,
+        nextCursor: nextOffset < all.length ? encodeCursor(target, nextOffset) : null,
+        totalEntries: all.length,
+        truncated: false,
+      };
+    });
   }
 
-  async stat(connectionId: string, remotePath: string, followSymlink: boolean, style?: 'posix' | 'windows'): Promise<StatResult> {
+  async stat(
+    connectionId: string,
+    remotePath: string,
+    followSymlink: boolean,
+    style?: 'posix' | 'windows',
+    requestSignal?: AbortSignal,
+  ): Promise<StatResult> {
     const target = assertRemotePath(remotePath, style);
-    const { entry, sftp } = await this.manager.getSftp(connectionId);
-    this.manager.touch(entry);
+    return this.withTimeout(connectionId, this.config.execTimeoutMs, 'sftp_stat', requestSignal, async (sftp, signal) => {
+      const stats = await abortable(followSymlink ? sftpStat(sftp, target) : sftpLstat(sftp, target), signal);
+      let followed = false;
+      let linkTarget: string | undefined;
 
-    let stats = followSymlink ? await sftpStat(sftp, target) : await sftpLstat(sftp, target);
-    let followed = false;
-    let linkTarget: string | undefined;
-
-    if (!followSymlink && stats.isSymbolicLink()) {
-      linkTarget = await sftpReadlink(sftp, target).catch(() => undefined);
-      if (followSymlink === false) {
-        // 保持 lstat 语义
+      if (!followSymlink && stats.isSymbolicLink()) {
+        try {
+          linkTarget = await abortable(sftpReadlink(sftp, target), signal);
+        } catch (error) {
+          if (signal.aborted || (error instanceof AppError && (error.code === 'TRANSFER_TIMEOUT' || error.code === 'TRANSFER_CANCELLED'))) {
+            throw error;
+          }
+          linkTarget = undefined;
+        }
       }
-    }
-    if (followSymlink) {
-      followed = true;
-      stats = await sftpStat(sftp, target);
-    }
+      if (followSymlink) {
+        // sftpStat already followed the link; reuse that result instead of issuing
+        // a second identical STAT request.
+        followed = true;
+      }
 
-    const result: StatResult = {
-      remotePath: target,
-      type: entryTypeOf(stats),
-      size: stats.size ?? 0,
-      mode: formatMode(stats.mode ?? 0),
-      uid: stats.uid ?? 0,
-      gid: stats.gid ?? 0,
-      mtime: mtimeIso(stats),
-      atime: atimeIso(stats),
-      followedSymlink: followed,
-    };
-    if (linkTarget !== undefined) result.linkTarget = linkTarget;
-    return result;
+      const result: StatResult = {
+        remotePath: target,
+        type: entryTypeOf(stats),
+        size: stats.size ?? 0,
+        mode: formatMode(stats.mode ?? 0),
+        uid: stats.uid ?? 0,
+        gid: stats.gid ?? 0,
+        mtime: mtimeIso(stats),
+        atime: atimeIso(stats),
+        followedSymlink: followed,
+      };
+      if (linkTarget !== undefined) result.linkTarget = linkTarget;
+      return result;
+    });
   }
 
   /**
    * 读取远端普通文本文件的有限区间（日志尾/指定范围）。
-   * 只读常规文件，拒绝符号链接；内容只放在结构化结果里，文本块由调用方给短摘要。
+   * 只读常规文件，拒绝符号链接。
+   *
+   * 偏移语义：startOffset / nextOffset / length 都是 UTF-8 字节偏移。
+   * - tail 从窗口内第一个完整字符开始；
+   * - range 的 nextOffset 指向第一个未返回的完整字符；
+   * - 手填偏移落在字符中间时跳到该字符末尾，并通过 startOffset 回报实际起点；
+   * - length 是请求的字节窗口；最多向前和向后各探查 3 字节以确认字符边界。
    */
   async readText(
     connectionId: string,
@@ -578,92 +808,96 @@ export class SftpService {
       length: number;
       expectedSize?: number;
     },
+    requestSignal?: AbortSignal,
   ): Promise<ReadTextResult> {
     const target = assertRemotePath(params.remotePath, params.style);
-    const { entry, sftp } = await this.manager.getSftp(connectionId);
-    this.manager.touch(entry);
-
-    const stats = await sftpLstat(sftp, target);
-    if (stats.isSymbolicLink()) {
-      throw new AppError('INVALID_ARGUMENT', 'Refusing to read a symbolic link; resolve the path first');
-    }
-    if (!stats.isFile()) {
-      throw new AppError('INVALID_ARGUMENT', 'Only regular files can be read with sftp_read_text');
-    }
-
-    const fileSize = stats.size ?? 0;
-    const mtime = mtimeIso(stats);
-    if (params.expectedSize !== undefined && fileSize < params.expectedSize) {
-      throw new AppError('SOURCE_CHANGED', 'File is smaller than the expected snapshot size', {
-        hint: 'The file was truncated or rotated; take a new tail snapshot instead of joining old and new output.',
-      });
-    }
-
-    const start = params.mode === 'tail'
-      ? Math.max(0, fileSize - params.length)
-      : Math.min(params.offset, fileSize);
-    const wanted = Math.min(params.length, Math.max(0, fileSize - start));
-
-    const raw = await new Promise<Buffer>((resolve, reject) => {
-      sftp.open(target, 'r', (openError, handle) => {
-        if (openError) {
-          reject(new AppError(isSftpNoSuchFile(openError) ? 'FILE_NOT_FOUND' : 'SFTP_UNSUPPORTED',
-            `Cannot open remote file: ${target}`, { cause: openError }));
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let position = start;
-        let remaining = wanted;
-        const done = (error?: Error) => {
-          sftp.close(handle, () => {
-            if (error) reject(error);
-            else resolve(Buffer.concat(chunks));
-          });
-        };
-        const step = () => {
-          if (remaining <= 0) {
-            done();
-            return;
+    try {
+      return await this.withTimeout(connectionId, this.config.readTextTimeoutMs, 'sftp_read_text', requestSignal,
+        async (sftp, signal, deadlineAt, closeHandle) => {
+          const stats = await abortable(sftpLstat(sftp, target), signal);
+          if (stats.isSymbolicLink()) {
+            throw new AppError('INVALID_ARGUMENT', 'Refusing to read a symbolic link; resolve the path first');
           }
-          const size = Math.min(65536, remaining);
-          const buffer = Buffer.allocUnsafe(size);
-          sftp.read(handle, buffer, 0, size, position, (readError, bytesRead) => {
-            if (readError) {
-              done(readError);
-              return;
-            }
-            if (!bytesRead) {
-              done();
-              return;
-            }
-            chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
-            position += bytesRead;
-            remaining -= bytesRead;
-            step();
-          });
-        };
-        step();
-      });
-    });
+          if (!stats.isFile()) {
+            throw new AppError('INVALID_ARGUMENT', 'Only regular files can be read with sftp_read_text');
+          }
 
-    const content = raw.toString('utf8');
-    const nextOffset = start + raw.length;
-    return {
-      remotePath: target,
-      mode: params.mode,
-      encoding: 'utf8',
-      content,
-      startOffset: start,
-      nextOffset,
-      fileSize,
-      snapshotSize: params.mode === 'tail' ? fileSize : null,
-      eof: nextOffset >= fileSize,
-      truncated: raw.length < wanted || (params.mode === 'range' && wanted < params.length && nextOffset < fileSize) || nextOffset < fileSize,
-      mtime,
-      ...(params.expectedSize !== undefined && fileSize > params.expectedSize
-        ? { note: 'File grew since the expected snapshot; content after the snapshot may be new.' }
-        : {}),
-    };
+          const fileSize = stats.size ?? 0;
+          const mtime = mtimeIso(stats);
+          if (params.expectedSize !== undefined && fileSize < params.expectedSize) {
+            throw new AppError('SOURCE_CHANGED', 'File is smaller than the expected snapshot size', {
+              hint: 'The file was truncated or rotated; take a new tail snapshot instead of joining old and new output.',
+            });
+          }
+
+          const requestedStart = params.mode === 'tail'
+            ? Math.max(0, fileSize - params.length)
+            : Math.min(params.offset, fileSize);
+          const readStart = Math.max(0, requestedStart - 3);
+          const readEnd = Math.min(requestedStart + params.length + 3, fileSize);
+          const handle = await openSftpHandle(
+            (cb) => sftp.open(target, 'r', cb),
+            (error) => mapSftpError(error, '打开远端文件', target),
+            signal,
+            closeHandle,
+          );
+          let raw: Buffer;
+          let readCompleted = false;
+          let closeResult: HandleCloseResult;
+          try {
+            raw = await readRemoteRange(sftp, handle, readStart, readEnd - readStart, signal);
+            readCompleted = true;
+          } finally {
+            // An already cancelled read still needs a bounded attempt to close its handle.
+            const budget = readCompleted ? Math.max(1, Math.min(2_000, deadlineAt - Date.now())) : 2_000;
+            closeResult = await closeHandle(handle, budget);
+          }
+          if (closeResult !== 'closed') {
+            throw new AppError(closeResult === 'timed_out' ? 'TRANSFER_TIMEOUT' : 'TRANSFER_FAILED',
+              'Remote file handle closure was not confirmed. Reconnect before reading again.');
+          }
+          signal.throwIfAborted();
+
+          const offsetInBuffer = Math.min(requestedStart - readStart, raw.length);
+          const start = firstUtf8Boundary(raw, offsetInBuffer);
+          const body = raw.subarray(start);
+          const available = Math.min(params.length, body.length);
+          const atEof = readStart + start + available >= fileSize || raw.length < readEnd - readStart;
+          let completeBytes = atEof && available === body.length
+            ? available : utf8CompletePrefixLength(body.subarray(0, available));
+          // The tool's minimum window fits any character. Allow a short internal window to advance too.
+          if (completeBytes === 0 && body.length > 0) {
+            completeBytes = utf8CompletePrefixLength(body) || body.length;
+          }
+          const content = body.subarray(0, completeBytes).toString('utf8');
+          const startOffset = Math.max(requestedStart, readStart + start);
+          const nextOffset = startOffset + completeBytes;
+          const moreBytes = raw.length > offsetInBuffer && nextOffset < fileSize;
+          return {
+            remotePath: target,
+            mode: params.mode,
+            encoding: 'utf8',
+            content,
+            startOffset,
+            nextOffset,
+            fileSize,
+            snapshotSize: params.mode === 'tail' ? fileSize : null,
+            eof: !moreBytes,
+            truncated: moreBytes,
+            mtime,
+            ...(params.expectedSize !== undefined && fileSize > params.expectedSize
+              ? { note: 'File grew since the expected snapshot; content after the snapshot may be new.' }
+              : {}),
+          };
+        });
+    } catch (error) {
+      if (error instanceof AppError && error.code === 'TRANSFER_TIMEOUT' && !error.hint) {
+        throw new AppError('TRANSFER_TIMEOUT', `sftp_read_text timed out after ${this.config.readTextTimeoutMs}ms`, {
+          hint: 'Retry with a smaller length, or increase SSH_MCP_READ_TEXT_TIMEOUT_MS.',
+        });
+      }
+      throw error;
+    }
   }
 
   async transfer(
@@ -678,7 +912,9 @@ export class SftpService {
     const localPath = normalizeLocalPath(params.localPath);
     const upload = direction === 'upload';
     const checkpoint = params.checkpoint;
-    const previous = checkpoint?.partial;
+    const previousRecord = checkpoint?.partial;
+    const previous = previousRecord && isResumableCheckpoint(previousRecord) ? previousRecord : undefined;
+    const cleanupOnly = previousRecord && !previous ? previousRecord : undefined;
     const exclusive = upload && params.allowNonAtomicNoOverwrite === true;
     if (exclusive && params.overwrite) {
       throw new AppError('INVALID_ARGUMENT', 'allowNonAtomicNoOverwrite 与 overwrite=true 不能同时启用');
@@ -705,7 +941,28 @@ export class SftpService {
     let pendingPipe: Promise<void> | undefined;
     let publish = { atomicPublish: false, overwritten: false };
     let sha256 = '';
+    let cleanupPending = cleanupOnly !== undefined;
     try {
+      if (cleanupOnly) {
+        // A cleanup-only record has no resumable prefix. Delete the leftover
+        // before starting from zero; keep the record if deletion cannot be confirmed.
+        const cleaned = await cleanupWithin(upload
+          ? sftpUnlink(sftp, cleanupOnly.path).catch((error: unknown) => {
+              if (!isSftpNoSuchFile(error)) throw error;
+            })
+          : fs.promises.unlink(cleanupOnly.path).catch((error: unknown) => {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            }));
+        if (!cleaned) {
+          progress.tempCleaned = false;
+          throw new AppError('TRANSFER_FAILED', 'Previous temporary file could not be removed; retry or discard the checkpoint', {
+            hint: 'The transfer was not started. Check destination permissions and retry.',
+          });
+        }
+        cleanupPending = false;
+        progress.tempCleaned = true;
+        delete checkpoint!.partial;
+      }
       if (upload) {
         const existing = await abortable(sftpLstat(sftp, remotePath).catch((error: unknown) => {
           if (error instanceof AppError && error.code === 'FILE_NOT_FOUND') return undefined;
@@ -824,7 +1081,7 @@ export class SftpService {
         progress.phase = 'publishing';
         progress.targetState = 'unknown';
         try {
-          publish = await abortable(publishRemoteFile(sftp, tempPath, remotePath, params.overwrite, signal), signal);
+          publish = await abortable(publishRemoteFile(sftp, tempPath, remotePath, params.overwrite), signal);
         } catch (error) {
           // 来自服务端的失败应答确认未发布。掉线/超时时发布结果可能已经生效。
           if (!signal.aborted && error instanceof AppError &&
@@ -853,7 +1110,9 @@ export class SftpService {
       progress.phase = 'cleaning';
       if (pendingPipe) await cleanupWithin(pendingPipe);
       if (keepPartial) {
-        checkpoint.partial = { path: tempPath!, bytes: acknowledged, sha256: acknowledgedHasher.copy().digest('hex') };
+        checkpoint.partial = {
+          path: tempPath!, bytes: acknowledged, sha256: acknowledgedHasher.copy().digest('hex'), kind: 'resumable',
+        };
       } else if (!keepPrevious && tempPath && upload && (!checkpoint || ownsTemp)) {
         progress.tempCleaned = await cleanupWithin(sftpUnlink(sftp, tempPath).catch((error: unknown) => {
           if (!isSftpNoSuchFile(error)) throw error;
@@ -867,10 +1126,18 @@ export class SftpService {
         }
       }
       if (checkpoint && !keepPartial && !keepPrevious) {
-        if (tempPath && ownsTemp && !progress.tempCleaned && progress.targetState === 'untouched') {
-          // A failed unlink can be retried via batch discard. Zero bytes marks cleanup-only.
-          checkpoint.partial = { path: tempPath, bytes: 0, sha256: '' };
-        } else if (!tempPath || progress.tempCleaned || progress.targetState === 'published') delete checkpoint.partial;
+        const needsCleanup = !cleanupPending && tempPath !== undefined && ownsTemp && !progress.tempCleaned;
+        if (cleanupPending) {
+          // The pre-transfer cleanup failed or timed out; keep the record so the
+          // caller can retry or discard it explicitly.
+        } else if (needsCleanup) {
+          // Published/unknown/untouched: the leftover temp is never a resume point.
+          // Keep a cleanup-only record so a later retry or discard can remove it
+          // without rewriting a confirmed published target.
+          checkpoint.partial = { path: tempPath!, bytes: 0, sha256: '', kind: 'cleanup' };
+        } else if (!tempPath || progress.tempCleaned || progress.targetState === 'published') {
+          delete checkpoint.partial;
+        }
       }
       if (progress.measureBytes) {
         progress.bytesTransferred = progress.measureBytes();

@@ -42,11 +42,11 @@ function makeStub(overrides: Partial<StubSftp> = {}): { sftp: SFTPWrapper; calls
   return { sftp: stub as unknown as SFTPWrapper, calls };
 }
 
-test('overwrite=false：hardlink 成功 → 原子不覆盖，并清理临时文件', async () => {
+test('overwrite=false：hardlink 成功 → 原子不覆盖，临时文件清理由调用方负责', async () => {
   const { sftp, calls } = makeStub();
   const result = await publishRemoteFile(sftp, '/tmp/.a.part', '/tmp/a', false);
   assert.deepEqual(result, { atomicPublish: true, overwritten: false });
-  assert.deepEqual(calls, ['hardlink', 'unlink:/tmp/.a.part']);
+  assert.deepEqual(calls, ['hardlink']);
 });
 
 test('overwrite=false：目标已存在 → FILE_EXISTS，且不清理已发布内容', async () => {

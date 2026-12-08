@@ -5,6 +5,7 @@
  * stdout 严格保留给 MCP 协议消息；所有诊断、配置错误与日志一律写 stderr。
  */
 
+import { format } from 'node:util';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { loadConfig } from './config.js';
 import { ConfigError } from './errors.js';
@@ -27,6 +28,9 @@ const HELP = `ssh-sftp-mcp ${SERVER_VERSION} — 独立 SSH/SFTP MCP 服务（st
   SSH_MCP_MAX_CHANNELS_PER_CONNECTION 每连接最大活动通道数（默认 4）
   SSH_MCP_TRANSFER_TIMEOUT_MS         单次传输时限（默认 3600000）
   SSH_MCP_TRANSFER_RATE_LIMIT_BPS     传输限速，0 表示不限（默认 0）
+  SSH_MCP_READ_TEXT_MAX_BYTES         sftp_read_text 单次上限（默认 262144）
+  SSH_MCP_READ_TEXT_TIMEOUT_MS        sftp_read_text 总时限（默认 15000）
+  SSH_MCP_BATCH_MAX_DURATION_MS       命令批次总时限（默认 600000）
   SSH_MCP_LOG_LEVEL                   debug/info/warn/error/silent（默认 warn）
 
 安全提示: 该服务允许连接任意可达主机，并读写本机 OS 账号可访问的任意路径。
@@ -37,7 +41,7 @@ const HELP = `ssh-sftp-mcp ${SERVER_VERSION} — 独立 SSH/SFTP MCP 服务（st
 function redirectConsoleToStderr(): void {
   const write = (...args: unknown[]): void => {
     try {
-      process.stderr.write(`${args.map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' ')}\n`);
+      process.stderr.write(`${format(...args)}\n`);
     } catch {
       // 忽略
     }
@@ -79,6 +83,9 @@ async function main(): Promise<void> {
   const shutdown = async (reason: string, exitCode = 0): Promise<void> => {
     if (exiting) return;
     exiting = true;
+    // 兜底硬退出：防止异常状态下底层句柄/定时器卡住，导致孤儿进程滞留。
+    const forceExit = setTimeout(() => process.exit(exitCode || 1), 5_000);
+    forceExit.unref?.();
     logger.info('server.shutdown', { reason });
     try {
       await built.server.close();
@@ -90,6 +97,7 @@ async function main(): Promise<void> {
     } catch {
       // 忽略
     }
+    clearTimeout(forceExit);
     process.exit(exitCode);
   };
 

@@ -5,6 +5,7 @@
 
 import { ConfigError } from './errors.js';
 import type { LogLevel } from './logger.js';
+import { expandHomePath } from './safe-path.js';
 
 export interface Config {
   /** known_hosts 文件；缺省时回落到当前 OS 用户的 ~/.ssh/known_hosts。 */
@@ -27,6 +28,8 @@ export interface Config {
   batchStepCommandChars: number;
   batchCommandChars: number;
   readTextMaxBytes: number;
+  /** sftp_read_text 从路径检查、打开、读取到关闭的总时限。 */
+  readTextTimeoutMs: number;
   maxOutputBytes: number;
   transferTimeoutMs: number;
   transferRateLimitBps: number;
@@ -86,7 +89,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const idleTimeoutMs = readInt(env, 'SSH_MCP_IDLE_TIMEOUT_MS', 600_000, 1_000, 86_400_000);
 
   return {
-    ...(knownHostsRaw ? { knownHostsPath: knownHostsRaw } : {}),
+    ...(knownHostsRaw ? { knownHostsPath: expandHomePath(knownHostsRaw) } : {}),
     enablePasswordAuth: readBool(env, 'SSH_MCP_ENABLE_PASSWORD_AUTH', true),
     passwordEnvPrefix,
     maxConnections: readInt(env, 'SSH_MCP_MAX_CONNECTIONS', 8, 1, 128),
@@ -105,6 +108,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     batchStepCommandChars: readInt(env, 'SSH_MCP_BATCH_STEP_COMMAND_CHARS', 16_384, 256, 100_000),
     batchCommandChars: readInt(env, 'SSH_MCP_BATCH_COMMAND_CHARS', 65_536, 256, 1_000_000),
     readTextMaxBytes: readInt(env, 'SSH_MCP_READ_TEXT_MAX_BYTES', 262_144, 1_024, 4_194_304),
+    readTextTimeoutMs: readInt(env, 'SSH_MCP_READ_TEXT_TIMEOUT_MS', 15_000, 1_000, 300_000),
     maxOutputBytes: readInt(env, 'SSH_MCP_MAX_OUTPUT_BYTES', 1_048_576, 1_024, 268_435_456),
     // 传输时限必须为正：不设总时限会让磁盘满/对端假死时长期占用资源。
     transferTimeoutMs: readInt(env, 'SSH_MCP_TRANSFER_TIMEOUT_MS', 3_600_000, 1_000, 86_400_000),

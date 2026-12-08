@@ -13,10 +13,24 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { AppError } from './errors.js';
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Expand only this machine's home directory forms: `~`, `~/...`, `~\...`.
+ * Remote paths intentionally keep POSIX rules and never pass through here.
+ */
+export function expandHomePath(input: string): string {
+  if (input === '~') return os.homedir();
+  if (input.startsWith('~/')) return path.join(os.homedir(), input.slice(2));
+  // `~\...` is a Windows-style home prefix; normalize its separators so the
+  // same input also works on POSIX hosts (where backslash is a filename char).
+  if (input.startsWith('~\\')) return path.join(os.homedir(), input.slice(2).replaceAll('\\', '/'));
+  return input;
+}
 
 export function normalizeLocalPath(input: string): string {
   if (typeof input !== 'string' || input.trim() === '') {

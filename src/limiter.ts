@@ -55,35 +55,86 @@ export class Semaphore {
 }
 
 /**
- * 平均速率限制流：按“已发送字节 / 速率”推进节拍，避免瞬间打满链路。
- * 只在配置了 SSH_MCP_TRANSFER_RATE_LIMIT_BPS > 0 时插入管道。
+ * 平滑平均速率限制流：按“已发送字节 / 速率”推进节拍。
+ *
+ * 大块不再一次性延迟（256 KiB @ 4 KiB/s 曾要等 64 秒），而是按约 100ms
+ * 的预算分片发送，进度与数据都能持续前进；同一时刻只保留一个输入块，
+ * 背压由上游流的 highWaterMark 与本 transform 的 callback 控制。
  */
 export class RateLimitTransform extends Transform {
   private readonly bytesPerSecond: number;
+  /** 每次推进约 100ms 的数据量，至少 1 字节。 */
+  private readonly quantum: number;
   private sentBytes = 0;
   private startedAt = 0;
+  private pending?: Buffer;
+  private pendingCallback?: TransformCallback;
   private timer?: NodeJS.Timeout;
 
   constructor(bytesPerSecond: number) {
     super();
     this.bytesPerSecond = Math.max(1, Math.floor(bytesPerSecond));
+    this.quantum = Math.max(1, Math.min(256 * 1024, Math.floor(this.bytesPerSecond / 10)));
   }
 
   override _transform(chunk: Buffer, _encoding: BufferEncoding, callback: TransformCallback): void {
-    if (this.startedAt === 0) this.startedAt = Date.now();
-    this.sentBytes += chunk.length;
-    const targetElapsedMs = (this.sentBytes / this.bytesPerSecond) * 1_000;
-    const actualElapsedMs = Date.now() - this.startedAt;
-    const waitMs = Math.max(0, targetElapsedMs - actualElapsedMs);
-    if (waitMs < 1) {
-      callback(null, chunk);
+    this.pending = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    this.pendingCallback = callback;
+    this.pump();
+  }
+
+  private readonly pump = (): void => {
+    this.timer = undefined;
+    const pending = this.pending;
+    if (!pending) {
+      const callback = this.pendingCallback;
+      this.pendingCallback = undefined;
+      callback?.();
       return;
     }
-    this.timer = setTimeout(() => callback(null, chunk), waitMs);
+    if (this.destroyed) {
+      this.pending = undefined;
+      this.pendingCallback = undefined;
+      return;
+    }
+
+    const now = Date.now();
+    if (this.startedAt === 0) this.startedAt = now;
+    const allowed = Math.floor(((now - this.startedAt) * this.bytesPerSecond) / 1_000);
+    const sendBytes = Math.min(pending.length, Math.max(0, allowed - this.sentBytes));
+    if (sendBytes > 0) {
+      this.sentBytes += sendBytes;
+      this.pending = sendBytes === pending.length ? undefined : pending.subarray(sendBytes);
+      this.push(pending.subarray(0, sendBytes));
+      if (!this.pending) {
+        const callback = this.pendingCallback;
+        this.pendingCallback = undefined;
+        callback?.();
+        return;
+      }
+    }
+
+    // Wait until at least one quantum (about 100ms of data) is affordable.
+    const targetMs = ((this.sentBytes + this.quantum) * 1_000) / this.bytesPerSecond;
+    const waitMs = Math.max(1, Math.ceil(this.startedAt + targetMs - now));
+    this.timer = setTimeout(this.pump, waitMs);
+  };
+
+  override _flush(callback: TransformCallback): void {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    callback();
   }
 
   override _destroy(error: Error | null, callback: (error: Error | null) => void): void {
-    clearTimeout(this.timer);
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+    this.pending = undefined;
+    this.pendingCallback = undefined;
     callback(error);
   }
 }

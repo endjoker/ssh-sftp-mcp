@@ -87,6 +87,10 @@ ssh 10.0.0.5
 
 非 22 端口必须写 `[host]:port` 形式，`ssh -p 2222 host` 首次连接会自动这样记录。本服务也支持 OpenSSH 的 hashed host（`|1|salt|hash`）、通配符、`!` 否定与 `@revoked`。
 
+主机密钥算法会优先匹配该主机在 known_hosts 中记录的密钥类型（`ssh-rsa` 记录映射到 `rsa-sha2-512/256`），但旧的 `ssh-rsa`（SHA-1）签名始终不会启用。未知或变更密钥被拒绝时，错误信息会展示本次对端出示的 `SHA256:` 指纹并标注“待独立核验”，仍需通过独立可信渠道确认后再更新 known_hosts。
+
+本机路径参数（`keyPath`、`SSH_MCP_KNOWN_HOSTS`）支持 `~`、`~/...` 与 `~\...` 展开；远端路径仍按 POSIX 规则处理（Windows OpenSSH 远端配合 `remotePathStyle=windows`）。
+
 ### 2. 连接
 
 ```jsonc
@@ -130,7 +134,7 @@ ssh 10.0.0.5
 | 方式 | 参数 | 说明 |
 |---|---|---|
 | 私钥 | `{"type":"keyPath","keyPath":"..."}` | 私钥口令用 `passphraseEnv` 引用环境变量 |
-| Agent | `{"type":"agent"}` | POSIX 用 `SSH_AUTH_SOCK`；Windows 未设置时尝试 Pageant |
+| Agent | `{"type":"agent"}` | 显式 `SSH_AUTH_SOCK` 优先；Windows 未设置时先探测 OpenSSH Agent 命名管道 `\\.\pipe\openssh-ssh-agent`，不存在再回退 Pageant |
 | 密码 | `{"type":"password","passwordEnv":"SSH_MCP_PASSWORD_X"}` | 变量名必须以 `SSH_MCP_PASSWORD_` 开头，值不进工具参数 |
 
 认证失败就是失败，不会静默换用其他方式。
@@ -147,7 +151,7 @@ ssh 10.0.0.5
 | `ssh_exec_batch_start` | 单主机顺序跑多个命令，立即返回 `batchId` |
 | `ssh_exec_batch_status` | 批次/步骤摘要，按偏移读取某一步的输出 |
 | `ssh_exec_batch_cancel` | 停止后续步骤并关闭当前通道 |
-| `ssh_exec_batch_retry` | 仅重跑可重试步骤；unknown 需显式确认 |
+| `ssh_exec_batch_retry` | 启动未执行的步骤，或显式确认一次 `unknown` 步骤重放 |
 | `ssh_connection_list` | 列出本进程持有的连接 |
 | `ssh_disconnect` | 关闭连接（幂等） |
 | `sftp_list` | 列远端目录（游标分页） |
@@ -160,24 +164,38 @@ ssh 10.0.0.5
 | `sftp_transfer_list` | 当前与近期传输记录 |
 | `sftp_batch_plan` / `sftp_batch_start` | 预览清单并执行目录批量传输 |
 | `sftp_batch_status` / `sftp_batch_retry` | 查看逐文件进度、重试失败项或安全续传 |
-| `sftp_batch_cancel` / `sftp_batch_discard` | 取消批次或清理其临时检查点 |
-| `diagnostics_recent` | 查看本进程脱敏诊断事件（无需读 stderr） |
+| `sftp_batch_cancel` / `sftp_batch_discard` | 取消批次或清理其临时检查点（支持 `force=true` 断联强制释放） |
+| `diagnostics_recent` | 查看本进程脱敏诊断事件（支持按 `transferId`/`batchId`/`connectionId` 过滤，无需读 stderr） |
 
 ## 日志排查
 
 - 短输出：`ssh_exec` 在远端过滤（`grep` / `tail` / `journalctl`），检查 `exitCode`、`truncated` 与 `outcome`。
 - 长输出：`ssh_exec_start` + `ssh_task_poll`，把上一页的 `nextOffset` 原样传回；`eof=true` 且游标到达末尾才表示该流读完，`droppedBeforeOffset` 表示环形缓冲已淘汰的旧字节。
-- 文件日志：`sftp_read_text` 用 `mode=tail` 取尾部、`mode=range` 按字节续读；内容只放在 `structuredContent`，文本块只返回摘要。`expectedSize` 与当前大小不符时返回 `SOURCE_CHANGED`，不拼接新旧日志。
+- 文件日志：`sftp_read_text` 用 `mode=tail` 取尾部、`mode=range` 按字节续读；`startOffset` / `nextOffset` 是 UTF-8 **字节**偏移，`tail` 从窗口内第一个完整字符开始，`range` 的 `nextOffset` 指向第一个未返回的完整字符。手填偏移落在字符中间时跳到该字符之后，并通过 `startOffset` 回报实际起点；非法编码按替换字符处理且游标继续推进。为确认字符边界，单次最多在请求窗口前后各多读 3 字节。
+- `sftp_read_text` 默认保持“结构化正文 + 文本摘要”。传 `outputFormat=text` 时正文放进 `content[].text`、结构化结果只保留元数据；`both` 两边都放。`expectedSize` 与当前大小不符时返回 `SOURCE_CHANGED`，不拼接新旧日志。
 
 ## 命令批次
 
 `ssh_exec_batch_start` 的 `steps` 在同一连接上**串行**执行，每步独立记录 `exitCode`、耗时与 stdout/stderr 字节偏移。
 
 - `stopOnError=true`（默认）时，非零退出码后的步骤标记 `blocked`；步骤超时同样停止批次。
+- 每步实际时限取 `min(步骤 timeoutMs, 批次剩余时间)`；批次总时限用尽时当前步骤按实际剩余时间截断，后续步骤标记 `blocked`，批次最终为 `completed_with_errors`，不会误报 `completed`。
 - 派发后没收到 exit-status 的步骤记为 `unknown`，批次随之停止且**绝不自动重放**。
-- `ssh_exec_batch_status` 传 `stepId` + `stdoutAfterOffset` / `stderrAfterOffset` 读取该步输出页，不会在每次状态响应里重复历史输出。
-- `ssh_exec_batch_retry` 默认只重跑 `pending` / `failed`；`unknown` 步骤要求该步 `retry=idempotent-once` 且列在 `confirmUnknownStepIds` 中。
-- `ssh_exec` 的 `retryPolicy` 默认 `before-dispatch`：只在命令尚未派发时重连并重试一次；`idempotent-once` 仅用于明确无副作用的命令。
+- `ssh_exec_batch_status` 传 `stepId` + `stdoutAfterOffset` / `stderrAfterOffset` 读取该步输出页，不会在每次状态响应里重复历史输出；单步进入终态后即报告 `eof=true`，`outputFormat=text` 会把该页正文放进文本块。
+- `ssh_exec_batch_retry` 默认选择 `pending` 或确认未派发且已启用重试的失败步骤。可显式选择尚未运行的 `blocked` 步骤。`unknown` 步骤仅允许 `retry=idempotent-once`，并同时列在 `stepIds` 和 `confirmUnknownStepIds` 中。每步最多重放一次，`retryCount` 显示已使用次数。超时、取消和已收到退出状态的步骤不支持重放。
+- `ssh_exec` 的 `retryPolicy` 支持 `never` / `before-dispatch`。默认在远端明确因资源不足拒绝打开会话通道时，在原连接再尝试一次。连接丢失后需重新 `ssh_connect`。传入旧的 `idempotent-once` 会被参数校验拒绝。
+
+## 输出上限
+
+| 场景 | 上限 | 配置来源与行为 |
+|---|---|---|
+| `ssh_exec` 每条流 | 1 MiB | `SSH_MCP_MAX_OUTPUT_BYTES`；超出时 `truncated=true`，保留前部 |
+| 长任务每个输出流保留缓冲 | 4 MiB | `SSH_MCP_TASK_OUTPUT_BUFFER_BYTES`；超出回收旧字节，轮询用 `droppedBeforeOffset` 报告缺口 |
+| `ssh_task_poll` 单次每流 | 默认 64 KiB，最大 1 MiB | 调用参数 `maxBytes`；`truncatedInSlice=true` 时用返回的 `nextOffset` 继续 |
+| 命令批次每个输出流保留缓冲 | 请求参数 256 B–1 MiB，默认 64 KiB | `ssh_exec_batch_start` 的 `maxOutputBytesPerStream`；每步独立保留 |
+| `ssh_exec_batch_status` 单次每流 | 256 B–1 MiB，默认 64 KiB | 调用参数 `maxBytes`；`eof` 表示该步已结束且无更多字节 |
+| `sftp_read_text` 单次 | 1 KiB–4 MiB，默认 64 KiB | `length` 参数；上限由 `SSH_MCP_READ_TEXT_MAX_BYTES` 约束，边界字符最多前后各多读 3 字节 |
+| `sftp_read_text` 总时限 | 默认 15 秒 | `SSH_MCP_READ_TEXT_TIMEOUT_MS`；超时返回 `TRANSFER_TIMEOUT`，句柄有独立关闭预算 |
 
 ## 大文件与超时
 
@@ -188,6 +206,7 @@ MCP 客户端通常对单次工具调用有超时（常见 60 秒），而大文
 - 有可信 SHA-256 时传 `expectedSha256`：单遍核对传输流，不需要回读；未提供时结果里 `expectedSha256Matched` 为 `null`
 - `verifyAfterWrite=true` 会额外回读目的端比对，大文件上会明显增加耗时
 - 取消在 `publishing` 阶段之后不保证撤销，请继续查询最终状态
+- exec 超时/取消会先尽力发送 `TERM` 请求再关闭通道；若有限宽限期内仍未确认关闭，服务会关闭整条 SSH 连接（相关任务按断线/未知处理），避免旧通道在会话上累积。`TERM` 只证明直接进程收到信号，子孙进程仍需自行确认
 
 实测参考（家用宽带 → 云主机，仅供预期管理）：50 MB 上传约 45–90 秒，50 MB 下载约 2 分钟；下行明显慢于上行时以实际链路为准。
 
@@ -198,8 +217,8 @@ MCP 客户端通常对单次工具调用有超时（常见 60 秒），而大文
 1. 调用 `sftp_batch_plan`，指定 `direction`、`localRoot`、`remoteRoot`；可用 `include`（相对路径 glob）筛选文件。
 2. 检查返回的文件清单与 `counts`，确认方向和路径无误后调用 `sftp_batch_start`。
 3. 轮询 `sftp_batch_status` 获取汇总、逐文件状态与分页结果；传输中可调用 `sftp_batch_cancel`。
-4. 对 `failed` / `interrupted` 项调用 `sftp_batch_retry`。可验证的临时文件会先校验大小、SHA-256 和源文件版本，再从检查点续传；`restart=true` 会清理检查点并从头重试。
-5. 调用 `sftp_batch_discard` 清理批次记录的临时文件并释放清单；已完成目标文件不会被删除。
+4. 对 `failed` / `interrupted` 项调用 `sftp_batch_retry`。检查点显式区分 `resumable` 与 `cleanup`：只有带正字节数和 SHA-256 的 `resumable` 记录会校验大小、前缀哈希和源文件版本后续传；`cleanup`（包括旧的 `bytes:0, sha256:''` 形态）只删除残留临时文件，绝不当作续传起点。`restart=true` 会清理检查点并从头重试未确认发布的文件。已确认发布的条目保留完成状态，重试只处理临时文件。
+5. 调用 `sftp_batch_discard` 清理批次记录的临时文件并释放清单；已完成目标文件不会被删除。若对端已不可达且留有未清理临时文件，可传 `force=true` 强制释放内存清单（结果会报告 `uncleanedPartials`）。
 
 默认不覆盖已有目标。预览的目录根必须已存在；传输时会创建缺失的目标子目录。符号链接和不支持的文件对象会被跳过。清单与检查点仅保存在当前进程内存中，进程重启后不能恢复；正常关闭会尽力清理已记录的部分文件。每批最多 1,000 个文件、扫描最多 5,000 个目录项、最多保留 16 个批次。
 
@@ -212,7 +231,8 @@ MCP 客户端通常对单次工具调用有超时（常见 60 秒），而大文
 - 远端发布：`hardlink@openssh.com` 原子不覆盖
 - 服务器/文件系统不支持时返回 `ATOMIC_NO_OVERWRITE_UNSUPPORTED`，不会退化成可能覆盖；确需降级时显式传 `allowNonAtomicNoOverwrite=true`（排他创建直接写目标，失败或取消可能留下部分文件）
 - `overwrite=true`：优先 `posix-rename@openssh.com` 原子替换，否则普通 rename 并在结果中 `atomicPublish=false`
-- 失败路径会清理临时文件（远端清理最多等 2 秒）
+- 失败路径会清理临时文件（远端清理最多等 2 秒，预算独立于已取消的传输信号）；发布已确认但清理失败时保留 `cleanup` 检查点，后续重试只删除残留临时文件，不会重写已发布目标
+- 发布结果无法确认时保留 `targetState=unknown` 与不确定状态，重试前应先独立核对目标
 
 ## 环境变量
 
@@ -233,7 +253,10 @@ MCP 客户端通常对单次工具调用有超时（常见 60 秒），而大文
 | `SSH_MCP_TASK_MAX_LIFETIME_MS` | `3600000` | 长任务最长存活时间 |
 | `SSH_MCP_MAX_TASKS` | `16` | 在途长任务上限 |
 | `SSH_MCP_TRANSFER_TIMEOUT_MS` | `3600000` | 单次传输服务端时限 |
-| `SSH_MCP_TRANSFER_RATE_LIMIT_BPS` | `0` | 传输限速，0 = 不限 |
+| `SSH_MCP_TRANSFER_RATE_LIMIT_BPS` | `0` | 传输限速，0 = 不限；大块按约 100ms 预算平滑分片 |
+| `SSH_MCP_READ_TEXT_MAX_BYTES` | `262144` | `sftp_read_text` 单次 length 上限 |
+| `SSH_MCP_READ_TEXT_TIMEOUT_MS` | `15000` | `sftp_read_text` 从路径检查到关闭的总时限 |
+| `SSH_MCP_BATCH_MAX_DURATION_MS` | `600000` | 命令批次总时限；剩余时间会截断当前步骤 |
 | `SSH_MCP_LOG_LEVEL` | `warn` | debug/info/warn/error/silent，只写 stderr |
 
 ## 安全模型
@@ -253,6 +276,8 @@ stdio 模式下每个客户端各自拉起一个 Server 进程，连接与任务
 - 无 delete / chmod；批量传输清单和断点仅在当前进程生命周期内有效
 - 仅 stdio 传输（HTTP 需另行设计认证与隔离）
 - 不支持 keyboard-interactive / OTP
+- 主机密钥算法固定排除 `ssh-rsa`（SHA-1）；只支持该算法的旧服务器无法连接
+- 同步下载仍为单请求在途；多请求流水线需在目标链路上完成基准对比后再决定是否启用
 - 远程路径默认按 POSIX 处理；Windows OpenSSH 服务端可用 `remotePathStyle=windows`（如 `C:\data\a.txt` 会转换为 `/C:/data/a.txt`）
 - 长任务状态与传输记录只在进程内存中，重启丢失；断线后标记 `unknown_after_disconnect`，不自动重放
 - 协议版本为 MCP `2025-11-25`（固定依赖的 SDK 支持上限）；不宣称支持更新的草案版本
@@ -286,6 +311,37 @@ E2E_CLIENT_KEY_B64="$(base64 -w0 clientkey)" \
 E2E_USERNAME=test E2E_PORT=2222 \
 node scripts/e2e-real-openssh.mjs
 ```
+
+WSL Ubuntu 全量 MCP 验收（覆盖全部 28 个工具；需要 sshd 已运行、私钥已加入目标用户
+`~/.ssh/authorized_keys`、主机公钥已写入本机 `known_hosts`）：
+
+```bash
+npm run build
+E2E_KEY_PATH="$HOME/.ssh/id_ed25519" E2E_HOST=127.0.0.1 E2E_PORT=22 \
+E2E_USERNAME=test node scripts/e2e-wsl-full.mjs
+# 或 npm run test:e2e:wsl
+```
+
+## 验收记录
+
+代码版本：工作区基于 `8ea0d2f`；验收日期 2026-12-08（部分数据采于 12-07）。
+
+- Windows `10.0.28000 x64`，Node `24.18.0`，Git Bash：`npm run test:all` 113 项全部通过。
+- WSL Ubuntu（Node `24.18.0`，OpenSSH `10.2p1`）：`npm run test:all` 113 项全部通过。
+- WSL Ubuntu 全量 MCP 验收：`scripts/e2e-wsl-full.mjs` 通过全部 28 个工具，覆盖连接/exec/长任务/命令批次、SFTP 列表/stat/读日志、同步与后台传输、目录批量、诊断、断连统计和 known_hosts 拒连。
+- 真实 OpenSSH 临时 sshd（WSL，`127.0.0.1`，临时机主/客户端密钥）：
+  - Ed25519 主机密钥：`scripts/e2e-real-openssh.mjs` 11 项通过；1 MiB 上传约 1.2 s、下载约 0.7 s。
+  - RSA 3072 主机密钥：11 项通过，确认 `rsa-sha2-*` 协商可用且 `ssh-rsa` 未启用。
+  - `SSH_MCP_TRANSFER_RATE_LIMIT_BPS=262144`：12 项通过；1 MiB 上传约 4.9 s、下载约 4.4 s，取消与同步超时均清理临时文件。
+  - Unix socket Agent：`ssh-agent` 加载密钥后以 `auth.type=agent` 连接并执行命令成功。
+
+| 批次 | 已覆盖 | 待验收 |
+|---|---|---|
+| 1 | 执行总时限/取消/槽位回收、exec 确认丢失、批次剩余时限、步骤超时阻塞、检查点分类、`sftp_read_text` 取消与时限、诊断字段与错误码；Windows 与 WSL 回归 | 真实 OpenSSH 下“通道 close 无响应”的强制隔离分支；WSL 下内置 ssh2 服务端与真实 sshd 的故障注入 |
+| 2 | UTF-8 多字节/四字节翻页、`outputFormat` 文本/结构化兼容、输出上限、本机家目录展开、known_hosts 算法偏好与拒连指纹、断连统计、工具标题；WSL Unix socket Agent；真实 OpenSSH Ed25519/RSA 主机密钥 | Windows 原生 OpenSSH Agent（本机服务处于 Disabled，未改系统配置）与 Pageant 实际认证；`~\...` 家目录在真实 Windows 认证链路中的回归 |
+| 3 | 预览复用 readdir 属性（内置服务端 40 文件目录 lstat ≤5）、限速平滑分片与销毁；真实 OpenSSH 低限速传输 | 真实低/高延迟基准（本地 loopback 不算高延迟）、下载多请求流水线收益评估；未确认收益前默认并发保持不变 |
+
+未在对应平台或真实链路上运行的项仍按“待验收”处理，不据此调整默认并发。
 
 ## License
 

@@ -4,6 +4,22 @@ const safeFields = ['connection', 'transferId', 'direction', 'state', 'bytesTran
 type Level = 'debug' | 'info' | 'warn' | 'error';
 type RecordValue = string | number | boolean;
 
+export interface DiagnosticsFilter {
+  transferId?: string;
+  batchId?: string;
+  connectionId?: string;
+}
+
+function matchesId(actual: unknown, expected: string): boolean {
+  if (typeof actual !== 'string') return false;
+  if (actual === expected) return true;
+  // 统一支持完整 ID、至少 6 字符的前缀以及带 '…' 的短 ID 互相匹配。
+  const actualPrefix = actual.endsWith('…') ? actual.slice(0, -1) : actual;
+  const expectedPrefix = expected.endsWith('…') ? expected.slice(0, -1) : expected;
+  if (actualPrefix.length < 6 || expectedPrefix.length < 6) return false;
+  return actualPrefix.startsWith(expectedPrefix) || expectedPrefix.startsWith(actualPrefix);
+}
+
 export class Diagnostics {
   private readonly events: Array<{
     seq: number; ts: string; level: Level; event: string; fields: Record<string, RecordValue>;
@@ -18,7 +34,7 @@ export class Diagnostics {
       for (const key of safeFields) {
         const value = data[key];
         if ((typeof value === 'number' && Number.isFinite(value)) || typeof value === 'boolean' ||
-            (typeof value === 'string' && /^[\w.…-]{1,64}$/.test(value))) safe[key] = value;
+            (typeof value === 'string' && /^[\w.:…-]{1,64}$/.test(value))) safe[key] = value;
       }
       this.events.push({ seq: ++this.seq, ts: new Date().toISOString(), level, event, fields: safe });
       if (this.events.length > 200) this.events.shift();
@@ -32,7 +48,13 @@ export class Diagnostics {
     };
   }
 
-  recent(limit: number, transferId?: string) {
-    return this.events.filter((entry) => transferId === undefined || entry.fields['transferId'] === transferId).slice(-limit);
+  recent(limit: number, filter?: string | DiagnosticsFilter) {
+    const normalized: DiagnosticsFilter = typeof filter === 'string' ? { transferId: filter } : (filter ?? {});
+    return this.events.filter((entry) => {
+      if (normalized.transferId !== undefined && !matchesId(entry.fields['transferId'], normalized.transferId)) return false;
+      if (normalized.batchId !== undefined && !matchesId(entry.fields['batchId'], normalized.batchId)) return false;
+      if (normalized.connectionId !== undefined && !matchesId(entry.fields['connection'], normalized.connectionId)) return false;
+      return true;
+    }).slice(-limit);
   }
 }

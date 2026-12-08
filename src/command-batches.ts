@@ -50,6 +50,8 @@ interface StepAttemptRecord {
 interface BatchStep extends BatchStepInput {
   state: StepState;
   attempt: number;
+  /** Number of explicitly confirmed post-dispatch replays already used. */
+  retryCount: number;
   startedAt: number | null;
   endedAt: number | null;
   durationMs: number | null;
@@ -82,10 +84,17 @@ interface Batch {
   activeStepId?: string;
   activeAttempt?: number;
   deadline: number;
+  /** 批次总时限导致步骤被提前截断或阻塞。 */
+  deadlineHit: boolean;
 }
 
 const FINISHED: ReadonlySet<BatchState> = new Set(['completed', 'completed_with_errors', 'cancelled', 'unknown_after_disconnect']);
+/** 这些错误发生在命令派发之前，失败步骤可以安全地再次启动。 */
+const BEFORE_DISPATCH_CODES: ReadonlySet<string> = new Set([
+  'CONNECTION_NOT_FOUND', 'CONNECTION_LOST', 'LIMIT_EXCEEDED', 'INVALID_ARGUMENT',
+]);
 const RETAIN_MS = 60 * 60 * 1_000;
+const RETAIN_COUNT = 64;
 
 export class CommandBatches {
   private readonly batches = new Map<string, Batch>();
@@ -95,6 +104,7 @@ export class CommandBatches {
     private readonly config: Config,
     private readonly manager: ConnectionManager,
     private readonly logger: Logger,
+    private readonly retainCount = RETAIN_COUNT,
   ) {}
 
   start(input: BatchInput, requestSignal: AbortSignal): ReturnType<CommandBatches['summary']> {
@@ -113,11 +123,13 @@ export class CommandBatches {
       });
     }
     this.validate(input);
+    this.manager.get(input.connectionId);
 
     const steps: BatchStep[] = input.steps.map((step) => ({
       ...step,
       state: 'pending',
       attempt: 0,
+      retryCount: 0,
       startedAt: null,
       endedAt: null,
       durationMs: null,
@@ -133,9 +145,10 @@ export class CommandBatches {
     }));
 
     const now = Date.now();
+    const trimmedName = input.name?.trim();
     const batch: Batch = {
       id: `e_${crypto.randomUUID()}`,
-      name: input.name,
+      ...(trimmedName ? { name: trimmedName } : {}),
       connectionId: input.connectionId,
       stopOnError: input.stopOnError,
       maxOutputBytesPerStream: input.maxOutputBytesPerStream,
@@ -145,11 +158,12 @@ export class CommandBatches {
       updatedAt: now,
       endedAt: null,
       deadline: now + this.config.batchMaxDurationMs,
+      deadlineHit: false,
     };
     batch.controller = new AbortController();
     this.batches.set(batch.id, batch);
     this.logger.info('ssh.batch.started', {
-      batchId: batch.id.slice(0, 10),
+      batchId: batch.id,
       connection: batch.connectionId.slice(0, 10),
       step: steps.length,
     });
@@ -172,7 +186,9 @@ export class CommandBatches {
     if (!step) throw new AppError('INVALID_ARGUMENT', `Unknown step id: ${output.stepId}`);
     const slice = (buffer: OffsetBuffer, after: number): BufferSlice & { eof: boolean } => {
       const page = buffer.slice(after, output.maxBytes);
-      return { ...page, eof: page.nextOffset >= buffer.endOffset && FINISHED.has(batch.state) };
+      // 单步进入终态后不再有新增输出，无需等到整个批次结束才报告 eof。
+      const stepFinished = step.endedAt !== null && step.state !== 'running';
+      return { ...page, eof: page.nextOffset >= buffer.endOffset && (stepFinished || FINISHED.has(batch.state)) };
     };
     return {
       ...summary,
@@ -206,36 +222,58 @@ export class CommandBatches {
     if (this.activeCount() >= this.config.maxBatches) {
       throw new AppError('LIMIT_EXCEEDED', `Concurrent batch limit reached (${this.config.maxBatches})`);
     }
-    if (connectionId && connectionId !== batch.connectionId) batch.connectionId = connectionId;
+    if (this.stopping) throw new AppError('INTERNAL_ERROR', 'Server is shutting down');
+    const requested = stepIds ?? [];
     const confirmed = new Set(confirmUnknownStepIds ?? []);
-    const selected = stepIds
-      ? batch.steps.filter((step) => stepIds.includes(step.id))
-      : batch.steps.filter((step) => step.state === 'pending' || step.state === 'failed');
-    if (selected.length === 0) throw new AppError('RETRY_NOT_ALLOWED', 'Batch has no retryable steps');
+    const selected = new Set(stepIds ?? batch.steps.filter((step) =>
+      step.state === 'pending' || this.canRetryBeforeDispatch(step)).map((step) => step.id));
+    if (selected.size === 0) throw new AppError('RETRY_NOT_ALLOWED', 'Batch has no retryable steps');
 
-    for (const step of selected) {
-      if (step.state === 'succeeded' || step.state === 'running') {
-        throw new AppError('RETRY_NOT_ALLOWED', `Step ${step.id} cannot be retried from state ${step.state}`);
+    const stepsById = new Map(batch.steps.map((step) => [step.id, step]));
+    for (const id of confirmed) {
+      if (!requested.includes(id) || stepsById.get(id)?.state !== 'unknown') {
+        throw new AppError('INVALID_ARGUMENT', `Confirmation must refer to an explicitly selected unknown step: ${id}`);
       }
+    }
+    for (const id of selected) {
+      const step = stepsById.get(id);
+      if (!step) throw new AppError('INVALID_ARGUMENT', `Unknown step id: ${id}`);
       if (step.state === 'unknown') {
-        if (step.retry !== 'idempotent-once') {
-          throw new AppError('RETRY_NOT_ALLOWED', `Step ${step.id} is not declared idempotent-once`);
+        if (step.retry !== 'idempotent-once' || step.retryCount >= 1 || !confirmed.has(id)) {
+          throw new AppError('RETRY_NOT_ALLOWED',
+            `Step ${id} requires idempotent-once, an unused replay budget, and explicit confirmation`);
         }
-        if (!confirmed.has(step.id)) {
-          throw new AppError('RETRY_NOT_ALLOWED', `Step ${step.id} has an unknown outcome; pass it in confirmUnknownStepIds after verification`);
-        }
+      } else if (step.state !== 'pending' && !(step.state === 'blocked' && step.attempt === 0) &&
+        !this.canRetryBeforeDispatch(step)) {
+        throw new AppError('RETRY_NOT_ALLOWED', `Step ${id} cannot be retried from state ${step.state}`);
       }
-      step.state = 'pending';
-      step.endedAt = null;
-      step.durationMs = null;
     }
 
+    const target = connectionId ?? batch.connectionId;
+    this.manager.get(target);
+    if (this.activeCount(target) >= 2) {
+      throw new AppError('LIMIT_EXCEEDED', 'Only two batches may run per connection');
+    }
+    batch.connectionId = target;
     batch.state = 'running';
-    batch.deadline = Date.now() + this.config.batchMaxDurationMs;
+    batch.endedAt = null;
+    batch.updatedAt = Date.now();
+    batch.deadline = batch.updatedAt + this.config.batchMaxDurationMs;
+    batch.deadlineHit = false;
     batch.controller = new AbortController();
-    batch.completion = this.run(batch, batch.controller.signal);
+    batch.completion = this.run(batch, batch.controller.signal, selected);
     void batch.completion.catch(() => undefined);
     return this.summary(batch);
+  }
+
+  private canRetryBeforeDispatch(step: BatchStep): boolean {
+    return step.state === 'failed' && step.errorCode !== undefined &&
+      BEFORE_DISPATCH_CODES.has(step.errorCode) && step.retry !== 'never' && step.retryCount === 0;
+  }
+
+  /** 当前在该连接上运行的批次数（供 ssh_disconnect 统计）。 */
+  activeCountFor(connectionId: string): number {
+    return this.activeCount(connectionId);
   }
 
   async shutdown(): Promise<void> {
@@ -248,18 +286,28 @@ export class CommandBatches {
     await Promise.allSettled([...this.batches.values()].map((batch) => batch.completion).filter(Boolean));
   }
 
-  private async run(batch: Batch, signal: AbortSignal): Promise<void> {
+  private async run(batch: Batch, signal: AbortSignal, selected?: ReadonlySet<string>): Promise<void> {
     try {
       for (const step of batch.steps) {
         if (signal.aborted) break;
-        if (step.state !== 'pending') continue;
-        if (Date.now() > batch.deadline) {
-          step.state = 'blocked';
-          step.note = 'Batch time limit reached before this step started.';
+        if (selected ? !selected.has(step.id) : step.state !== 'pending') continue;
+        const remainingBatchMs = batch.deadline - Date.now();
+        if (remainingBatchMs <= 0) {
+          batch.deadlineHit = true;
+          if (step.state === 'pending') {
+            step.state = 'blocked';
+            step.note = 'Batch time limit reached before this step started.';
+          }
           break;
         }
+        if (step.state === 'unknown') step.retryCount += 1;
         step.state = 'running';
+        step.endedAt = null;
+        step.durationMs = null;
         step.attempt += 1;
+        // 批次剩余时间不足时按实际值约束该步；不足 1 秒也不向上取整。
+        const stepTimeoutMs = Math.min(step.timeoutMs, remainingBatchMs);
+        const limitedByBatch = stepTimeoutMs < step.timeoutMs;
         step.startedAt = Date.now();
         batch.activeStepId = step.id;
         batch.activeAttempt = step.attempt;
@@ -270,25 +318,29 @@ export class CommandBatches {
           result = await runExecAttempt(this.manager, this.logger, {
             connectionId: batch.connectionId,
             command: step.command,
-            timeoutMs: step.timeoutMs,
+            timeoutMs: stepTimeoutMs,
             maxBytesPerStream: batch.maxOutputBytesPerStream,
             retry: step.retry,
-            label: `batch:${step.id}`,
+            label: step.id,
+            batchId: batch.id,
             signal,
           });
         } catch (error) {
           const failure = error instanceof AppError ? error : new AppError('INTERNAL_ERROR', 'Batch step failed', { cause: error });
           step.errorCode = failure.code;
           step.note = failure.message;
-          // 打开通道阶段的失败说明命令尚未派发，不能算 unknown。
-          const beforeDispatch = ['CONNECTION_NOT_FOUND', 'CONNECTION_LOST', 'AUTH_FAILED',
-            'HOST_KEY_NOT_TRUSTED', 'CONNECT_TIMEOUT', 'INVALID_ARGUMENT'].includes(failure.code);
-          step.state = beforeDispatch ? (failure.code === 'INVALID_ARGUMENT' ? 'failed' : 'failed') : 'unknown';
+          const beforeDispatch = BEFORE_DISPATCH_CODES.has(failure.code);
+          if (!beforeDispatch && failure.code !== 'TRANSFER_CANCELLED') {
+            step.state = 'unknown';
+            step.errorCode = 'COMMAND_RESULT_UNKNOWN';
+          } else {
+            step.state = beforeDispatch ? 'failed' : 'cancelled';
+          }
           step.endedAt = Date.now();
           step.durationMs = step.endedAt - (step.startedAt ?? step.endedAt);
           step.history.push({
             attempt: step.attempt, state: step.state, exitCode: null, signal: null,
-            durationMs: step.durationMs, stdoutBytes: 0, stderrBytes: 0, errorCode: failure.code, note: failure.message,
+            durationMs: step.durationMs, stdoutBytes: 0, stderrBytes: 0, errorCode: step.errorCode, note: failure.message,
           });
           this.blockRemaining(batch, step, signal.aborted ? 'Batch cancelled.' : 'Previous step failed to start.');
           break;
@@ -317,6 +369,7 @@ export class CommandBatches {
         });
         this.logger.info('ssh.exec.exit', {
           connection: batch.connectionId.slice(0, 10),
+          batchId: batch.id,
           step: step.id,
           attempt: step.attempt,
           state: step.state,
@@ -325,8 +378,17 @@ export class CommandBatches {
         });
 
         if (signal.aborted) {
-          step.state = 'cancelled';
           this.blockRemaining(batch, step, 'Batch cancelled.');
+          break;
+        }
+        if (result.outcome === 'timed_out' && limitedByBatch) {
+          batch.deadlineHit = true;
+          this.blockRemaining(batch, step, 'Batch time limit reached while this step was running.');
+          break;
+        }
+        if (result.outcome === 'timed_out') {
+          // 步骤自身超时同样停止批次，避免在已知卡住的命令后继续执行。
+          this.blockRemaining(batch, step, `Step ${step.id} timed out.`);
           break;
         }
         if (result.outcome === 'unknown') {
@@ -345,7 +407,7 @@ export class CommandBatches {
       delete batch.activeAttempt;
       delete batch.controller;
       batch.state = this.finalState(batch, signal.aborted);
-      this.logger.info('ssh.batch.finished', { batchId: batch.id.slice(0, 10), state: batch.state });
+      this.logger.info('ssh.batch.finished', { batchId: batch.id, connection: batch.connectionId.slice(0, 10), state: batch.state });
       this.prune();
     }
   }
@@ -362,6 +424,8 @@ export class CommandBatches {
   private finalState(batch: Batch, cancelled: boolean): BatchState {
     if (batch.steps.some((step) => step.state === 'unknown')) return 'unknown_after_disconnect';
     if (cancelled) return 'cancelled';
+    // 因批次总时限被截断/阻塞的步骤虽然状态是 blocked，不能再汇总为 completed。
+    if (batch.deadlineHit) return 'completed_with_errors';
     if (batch.steps.some((step) => !['succeeded', 'blocked'].includes(step.state))) return 'completed_with_errors';
     return 'completed';
   }
@@ -421,6 +485,7 @@ export class CommandBatches {
         id: step.id,
         state: step.state,
         attempt: step.attempt,
+        retryCount: step.retryCount,
         startedAt: step.startedAt === null ? null : new Date(step.startedAt).toISOString(),
         endedAt: step.endedAt === null ? null : new Date(step.endedAt).toISOString(),
         durationMs: step.durationMs,
@@ -458,8 +523,20 @@ export class CommandBatches {
 
   private prune(): void {
     const cutoff = Date.now() - RETAIN_MS;
+    const finished: Batch[] = [];
     for (const [id, batch] of this.batches) {
-      if (batch.endedAt !== null && batch.endedAt < cutoff) this.batches.delete(id);
+      if (batch.endedAt === null) continue;
+      if (batch.endedAt < cutoff) {
+        this.batches.delete(id);
+      } else {
+        finished.push(batch);
+      }
+    }
+    if (finished.length > this.retainCount) {
+      finished.sort((a, b) => a.endedAt! - b.endedAt!);
+      for (let index = 0; index < finished.length - this.retainCount; index += 1) {
+        this.batches.delete(finished[index]!.id);
+      }
     }
   }
 }

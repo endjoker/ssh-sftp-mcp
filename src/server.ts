@@ -94,6 +94,9 @@ const connectOutputSchema = z.object({
 
 const outputFormat = z.enum(['text', 'structured', 'both']).default('text')
   .describe('text puts content in text, structured puts it in structuredContent, both keeps the legacy shape');
+/** 读日志类工具默认保留既有的“结构化正文 + 文本摘要”行为。 */
+const bodyOutputFormat = z.enum(['text', 'structured', 'both']).default('structured')
+  .describe('structured keeps the body in structuredContent with a short text summary; text puts the body in the text block; both duplicates it');
 
 const remotePathStyle = z.enum(['posix', 'windows']).default('posix')
   .describe('Use windows when the remote is Windows OpenSSH; accepts a full drive path or a plain relative path');
@@ -196,6 +199,7 @@ const batchStepSummarySchema = z.object({
   id: z.string(),
   state: z.enum(['pending', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'unknown', 'blocked']),
   attempt: z.number().int(),
+  retryCount: z.number().int(),
   startedAt: z.string().nullable(),
   endedAt: z.string().nullable(),
   durationMs: z.number().nullable(),
@@ -230,11 +234,19 @@ const batchSummarySchema = z.object({
   steps: z.array(batchStepSummarySchema),
 });
 
+const offsetSliceOutputSchema = z.object({
+  text: z.string().optional(),
+  fromOffset: z.number(),
+  nextOffset: z.number(),
+  droppedBeforeOffset: z.number(),
+  truncatedInSlice: z.boolean(),
+  eof: z.boolean(),
+});
 const batchStatusOutputSchema = batchSummarySchema.extend({
   output: z.object({
     stepId: z.string(),
-    stdout: z.object({ text: z.string(), fromOffset: z.number(), nextOffset: z.number(), droppedBeforeOffset: z.number(), truncatedInSlice: z.boolean(), eof: z.boolean() }),
-    stderr: z.object({ text: z.string(), fromOffset: z.number(), nextOffset: z.number(), droppedBeforeOffset: z.number(), truncatedInSlice: z.boolean(), eof: z.boolean() }),
+    stdout: offsetSliceOutputSchema,
+    stderr: offsetSliceOutputSchema,
   }).optional(),
 });
 
@@ -254,7 +266,7 @@ const readTextOutputSchema = z.object({
   remotePath: z.string(),
   mode: z.enum(['tail', 'range']),
   encoding: z.literal('utf8'),
-  content: z.string(),
+  content: z.string().optional(),
   startOffset: z.number(),
   nextOffset: z.number(),
   fileSize: z.number(),
@@ -322,7 +334,15 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   const sftp = new SftpService(config, manager, logger);
   const batches = new SftpBatches(config, manager, sftp, transfers);
   const commandBatches = new CommandBatches(config, manager, logger);
-  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, {
+    instructions:
+      'Use ssh_exec for short non-interactive commands. Use ssh_exec_start plus ssh_task_poll for long-running commands, ' +
+      'and ssh_exec_batch_start for an ordered diagnostic sequence on one host. ' +
+      'Use sftp_read_text (mode=tail or range) to inspect remote logs without transferring whole files. ' +
+      'Use sftp_upload_start / sftp_download_start plus sftp_transfer_status for large transfers, and sftp_batch_plan ' +
+      'before sftp_batch_start for directory transfers. Commands and transfers are never replayed automatically after an ' +
+      'unknown outcome.',
+  });
 
   manager.start();
 
@@ -353,7 +373,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         openWorldHint: true,
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const info = await manager.connect({
           host: args.host,
@@ -361,7 +381,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           username: args.username,
           auth: args.auth,
           ...(args.connectTimeoutMs !== undefined ? { connectTimeoutMs: args.connectTimeoutMs } : {}),
-        });
+        }, extra.signal);
         // 严格按 outputSchema 返回：多一个字段都会被客户端的 additionalProperties:false 拒绝。
         const payload = {
           connectionId: info.connectionId,
@@ -396,8 +416,8 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         connectionId: z.string().min(1),
         command: z.string().min(1).max(100000).describe('Command text passed verbatim to the remote shell'),
         timeoutMs: z.number().int().min(1000).optional(),
-        retryPolicy: z.enum(['never', 'before-dispatch', 'idempotent-once']).default('before-dispatch')
-          .describe('Retry only before the command is dispatched. idempotent-once additionally allows one retry after an unknown result, only for side-effect-free commands.'),
+        retryPolicy: z.enum(['never', 'before-dispatch']).default('before-dispatch')
+          .describe('before-dispatch retries once on the existing SSH connection if the server explicitly rejects opening the session due to resource shortage. Ambiguous results are never replayed.'),
         outputFormat,
       },
       outputSchema: execOutputSchema,
@@ -408,7 +428,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         openWorldHint: true,
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const timeoutMs = resolveTimeoutMs(
           args.timeoutMs,
@@ -423,7 +443,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           timeoutMs,
           config.maxOutputBytes,
           logger,
-          { retry: args.retryPolicy },
+          { retry: args.retryPolicy, signal: extra.signal },
         );
         const meta =
           `[exitCode=${result.exitCode ?? 'null'} outcome=${result.outcome} durationMs=${result.durationMs}` +
@@ -464,7 +484,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         openWorldHint: true,
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const timeoutMs = resolveTimeoutMs(
           args.timeoutMs,
@@ -472,7 +492,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           config.maxExecTimeoutMs,
           'timeoutMs',
         );
-        const task = await tasks.start(args.connectionId, args.command, timeoutMs);
+        const task = await tasks.start(args.connectionId, args.command, timeoutMs, extra.signal);
         return ok(
           {
             taskId: task.taskId,
@@ -535,7 +555,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     {
       title: 'Cancel a long-running task',
       description:
-        'Requests closing the SSH exec channel owned by this task. channelCloseConfirmed reports whether a channel close or a remote exit status was observed; ' +
+        'Requests termination and closure of the SSH exec channel owned by this task. channelCloseConfirmed reports whether channel closure was observed. ' +
         'that only means the request was acknowledged by the server or remote side, and does not prove the remote command or its children have terminated.',
       inputSchema: { taskId: z.string().min(1) },
       outputSchema: cancelOutputSchema,
@@ -571,7 +591,8 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         'Poll with ssh_exec_batch_status and read step output by byte offset.',
       inputSchema: {
         connectionId: z.string().min(1),
-        name: z.string().min(1).max(64).optional().describe('Optional label for the batch'),
+        name: z.string().min(1).max(64).refine((value) => value.trim() !== '', 'name must not be blank')
+          .optional().describe('Optional label for the batch'),
         steps: z.array(z.object({
           id: z.string().min(1).max(64).describe('Unique step id (letters, digits, . : _ -)'),
           command: z.string().min(1).max(config.batchStepCommandChars),
@@ -613,7 +634,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
       title: 'Poll a command batch',
       description:
         'Returns batch and step summaries. Step output is not repeated here: pass stepId with stdoutAfterOffset / stderrAfterOffset to read one step output page. ' +
-        'eof on a stream means the batch is finished and no more bytes will arrive for that step.',
+        'eof on a stream means that step has finished and no more bytes will arrive for it. outputFormat=text moves the selected page body into the text block.',
       inputSchema: {
         batchId: z.string().min(1),
         stepOffset: z.number().int().min(0).default(0),
@@ -622,6 +643,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         stdoutAfterOffset: z.number().int().min(0).default(0),
         stderrAfterOffset: z.number().int().min(0).default(0),
         maxBytes: z.number().int().min(256).max(1_048_576).default(65_536),
+        outputFormat: bodyOutputFormat,
       },
       outputSchema: batchStatusOutputSchema,
       annotations: readAnnotations,
@@ -637,13 +659,29 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           });
         const summary = formatBatch(result);
         const page = (result as {
-          output?: { stepId: string; stdout: { fromOffset: number; nextOffset: number; eof: boolean }; stderr: { fromOffset: number; nextOffset: number; eof: boolean } };
+          output?: {
+            stepId: string;
+            stdout: { text: string; fromOffset: number; nextOffset: number; eof: boolean };
+            stderr: { text: string; fromOffset: number; nextOffset: number; eof: boolean };
+          };
         }).output;
         const extraText = page
           ? `\nstep ${page.stepId} stdout=${page.stdout.fromOffset}..${page.stdout.nextOffset}${page.stdout.eof ? ' eof' : ''}` +
             ` stderr=${page.stderr.fromOffset}..${page.stderr.nextOffset}${page.stderr.eof ? ' eof' : ''}`
           : '';
-        return ok({ ...result }, summary + extraText);
+        const includeBody = page !== undefined && args.outputFormat !== 'structured';
+        const body = includeBody
+          ? [page.stdout.text, page.stderr.text ? `--- stderr ---\n${page.stderr.text}` : '']
+              .filter((part) => part !== '').join('\n') + (extraText ? '\n' + extraText : '')
+          : summary + extraText;
+        if (page && args.outputFormat === 'text') {
+          const { text: stdoutText, ...stdoutMeta } = page.stdout;
+          const { text: stderrText, ...stderrMeta } = page.stderr;
+          void stdoutText;
+          void stderrText;
+          return ok({ ...result, output: { stepId: page.stepId, stdout: stdoutMeta, stderr: stderrMeta } }, body);
+        }
+        return ok({ ...result }, body);
       } catch (error) {
         return fail(error);
       }
@@ -674,15 +712,16 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   server.registerTool(
     'ssh_exec_batch_retry',
     {
-      title: 'Retry failed or pending batch steps',
+      title: 'Retry eligible batch steps',
       description:
-        'Restarts only retryable steps in an existing batch (default: pending and failed). Succeeded steps are never replayed. ' +
-        'A step whose outcome is unknown requires idempotent-once and must be listed explicitly in confirmUnknownStepIds.',
+        'Starts pending steps or retries failures known to have occurred before dispatch when retry is enabled. ' +
+        'Replay an unknown step at most once with retry=idempotent-once, stepIds, and confirmUnknownStepIds. ' +
+        'Timed-out, cancelled, and confirmed exit outcomes cannot be replayed.',
       inputSchema: {
         batchId: z.string().min(1),
         stepIds: z.array(z.string().min(1)).min(1).optional().describe('Explicit step ids to retry'),
         confirmUnknownStepIds: z.array(z.string().min(1)).optional()
-          .describe('Unknown-outcome steps the caller has verified and allows to be replayed once'),
+          .describe('Selected unknown-outcome steps the caller has verified and allows to be replayed once'),
         connectionId: z.string().min(1).optional().describe('Reconnect target if the original connection was closed'),
       },
       outputSchema: batchSummarySchema,
@@ -739,6 +778,8 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         closed: z.boolean(),
         alreadyClosed: z.boolean(),
         affectedTasks: z.number().int(),
+        activeTransfers: z.number().int().optional(),
+        activeCommandBatches: z.number().int().optional(),
       }),
       annotations: {
         readOnlyHint: false,
@@ -750,6 +791,8 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     async (args) => {
       try {
         const activeBefore = tasks.listActive().filter((task) => task.connectionId === args.connectionId).length;
+        const activeTransfers = transfers.activeCountFor(args.connectionId);
+        const activeCommandBatches = commandBatches.activeCountFor(args.connectionId);
         const result = await manager.disconnect(args.connectionId);
         return ok(
           {
@@ -757,6 +800,8 @@ export function buildServer(deps: ServerDeps): BuiltServer {
             closed: result.closed,
             alreadyClosed: result.alreadyClosed,
             affectedTasks: activeBefore,
+            activeTransfers,
+            activeCommandBatches,
           },
           result.closed ? 'Connection closed' : 'Connection not found or already closed',
         );
@@ -788,9 +833,9 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         openWorldHint: true,
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const result = await sftp.list(args.connectionId, args.remotePath, args.pageSize, args.cursor, args.remotePathStyle);
+        const result = await sftp.list(args.connectionId, args.remotePath, args.pageSize, args.cursor, args.remotePathStyle, extra.signal);
         const lines = result.entries.map(
           (entry) => `${entry.type === 'directory' ? 'd' : entry.type === 'symlink' ? 'l' : '-'} ${entry.mode} ${String(entry.size).padStart(12)} ${entry.mtime ?? '-'} ${entry.name}`,
         );
@@ -824,9 +869,9 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         openWorldHint: true,
       },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const result = await sftp.stat(args.connectionId, args.remotePath, args.followSymlink, args.remotePathStyle);
+        const result = await sftp.stat(args.connectionId, args.remotePath, args.followSymlink, args.remotePathStyle, extra.signal);
         const lines = [
           `path: ${result.remotePath}`,
           `type: ${result.type}`,
@@ -850,7 +895,8 @@ export function buildServer(deps: ServerDeps): BuiltServer {
       title: 'Read a remote text file range',
       description:
         'Reads a bounded range of a regular remote text file, typically the tail of a log. Rejects symbolic links and non-regular files. ' +
-        'Content is returned in structuredContent; the text block holds only a short summary, so the page is never duplicated in one message. ' +
+        'Offsets are UTF-8 byte offsets; tail starts at the first complete character in the window and range.nextOffset points to the first complete character not returned. ' +
+        'By default the body stays in structuredContent with a short text summary; outputFormat=text puts the body in the text block. ' +
         'mode=tail reads the last `length` bytes; mode=range reads from a byte offset. Use sftp_download when the whole file is needed.',
       inputSchema: {
         connectionId: z.string().min(1),
@@ -859,14 +905,15 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         mode: z.enum(['tail', 'range']).default('tail'),
         offset: z.number().int().min(0).default(0).describe('Byte offset for range mode; ignored in tail mode'),
         length: z.number().int().min(256).max(config.readTextMaxBytes).default(65536)
-          .describe('Maximum bytes to read in this call'),
+          .describe('Maximum bytes returned in this call; up to 3 extra bytes may be inspected at each boundary for UTF-8 alignment'),
         expectedSize: z.number().int().min(0).optional()
           .describe('Snapshot size from an earlier tail; a smaller file now returns SOURCE_CHANGED'),
+        outputFormat: bodyOutputFormat,
       },
       outputSchema: readTextOutputSchema,
       annotations: readAnnotations,
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const result = await sftp.readText(args.connectionId, {
           remotePath: args.remotePath,
@@ -875,12 +922,19 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           offset: args.offset,
           length: args.length,
           ...(args.expectedSize !== undefined ? { expectedSize: args.expectedSize } : {}),
-        });
+        }, extra.signal);
         const summary =
           `${result.remotePath} ${result.mode} bytes=${result.startOffset}..${result.nextOffset}/${result.fileSize} ` +
           `eof=${result.eof} encoding=${result.encoding}${result.truncated ? ' truncated' : ''}` +
           `${result.note ? `\n${result.note}` : ''}`;
-        return ok({ ...result }, summary);
+        const includeBody = args.outputFormat !== 'structured';
+        const body = includeBody && result.content !== '' ? `${result.content}\n${summary}` : summary;
+        if (args.outputFormat === 'text') {
+          const { content, ...metadata } = result;
+          void content;
+          return ok(metadata, body);
+        }
+        return ok({ ...result }, body);
       } catch (error) {
         return fail(error);
       }
@@ -923,33 +977,40 @@ export function buildServer(deps: ServerDeps): BuiltServer {
       return fail(error);
     }
   };
-  const uploadDescription = 'Uploads a local file readable by the server account. Publishes atomically via a remote hardlink and refuses to overwrite by default. ' +
+  const uploadDescription = 'Uploads a local file readable by the server account. localPath is on this machine; remotePath uses POSIX form (or remotePathStyle=windows for a Windows OpenSSH server). ' +
+    'Publishes atomically via a remote hardlink and refuses to overwrite by default. ' +
     'allowNonAtomicNoOverwrite=true writes the target directly with exclusive create and may leave a partial file on failure.';
-  const downloadDescription = 'Downloads to a local path writable by the server account. Publishes atomically and refuses to overwrite by default.';
+  const downloadDescription = 'Downloads a remote file to a local path writable by the server account. localPath is on this machine; remotePath uses POSIX form. ' +
+    'Publishes atomically and refuses to overwrite by default.';
   const syncDescription = ' This call waits for the transfer to finish. Use the matching *_start tool for long transfers.';
   const asyncDescription = ' Returns a transferId immediately; query progress and the final result with sftp_transfer_status.';
 
   server.registerTool('sftp_download', {
+    title: 'Download a remote file',
     description: downloadDescription + syncDescription,
     inputSchema: transferInput, outputSchema: transferOutputSchema, annotations: transferAnnotations,
   }, (args, extra) => sync('download', args, extra.signal));
 
   server.registerTool('sftp_upload', {
+    title: 'Upload a local file',
     description: uploadDescription + syncDescription,
     inputSchema: uploadInput, outputSchema: transferOutputSchema, annotations: transferAnnotations,
   }, (args, extra) => sync('upload', args, extra.signal));
 
   server.registerTool('sftp_download_start', {
+    title: 'Start a background download',
     description: downloadDescription + asyncDescription,
     inputSchema: transferInput, outputSchema: transferStatusSchema, annotations: transferAnnotations,
   }, (args, extra) => background('download', args, extra.signal));
 
   server.registerTool('sftp_upload_start', {
+    title: 'Start a background upload',
     description: uploadDescription + asyncDescription,
     inputSchema: uploadInput, outputSchema: transferStatusSchema, annotations: transferAnnotations,
   }, (args, extra) => background('upload', args, extra.signal));
 
   server.registerTool('sftp_transfer_status', {
+    title: 'Check transfer status',
     description: 'Returns transfer state, bytes processed, bytes verified and the final result. If the publish acknowledgement was lost, targetState=unknown - check the target before retrying.',
     inputSchema: { transferId: z.string().min(1) }, outputSchema: transferStatusSchema, annotations: readAnnotations,
   }, ({ transferId }) => {
@@ -961,6 +1022,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   });
 
   server.registerTool('sftp_transfer_cancel', {
+    title: 'Cancel a transfer',
     description: 'Cancels an in-flight transfer; keep polling until cleanup finishes. Once publishing has started the cancel cannot be guaranteed, so check the final state.',
     inputSchema: { transferId: z.string().min(1) }, outputSchema: transferStatusSchema,
     annotations: { ...transferAnnotations, idempotentHint: true },
@@ -973,6 +1035,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   });
 
   server.registerTool('sftp_transfer_list', {
+    title: 'List transfers',
     description: 'Lists current and recent transfers, including in-flight legacy synchronous calls and their transferId.',
     inputSchema: {}, outputSchema: z.object({ transfers: z.array(transferStatusSchema) }), annotations: readAnnotations,
   }, () => {
@@ -981,21 +1044,32 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   });
 
   server.registerTool('diagnostics_recent', {
-    description: 'Shows recent redacted diagnostic events in this process, optionally filtered by transferId.',
-    inputSchema: { transferId: z.string().min(1).optional(), limit: z.number().int().min(1).max(100).default(25) },
+    title: 'Show recent diagnostics',
+    description: 'Shows recent redacted diagnostic events in this process, optionally filtered by transferId, batchId, or connectionId.',
+    inputSchema: {
+      transferId: z.string().min(1).optional(),
+      batchId: z.string().min(1).optional(),
+      connectionId: z.string().min(1).optional(),
+      limit: z.number().int().min(1).max(100).default(25),
+    },
     outputSchema: z.object({ events: z.array(z.object({ seq: z.number(), ts: z.string(),
       level: z.string(), event: z.string(), fields: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
     })) }),
     annotations: readAnnotations,
-  }, ({ transferId, limit }) => {
-    const events = diagnostics.recent(limit, transferId);
+  }, ({ transferId, batchId, connectionId, limit }) => {
+    const events = diagnostics.recent(limit, {
+      ...(transferId !== undefined ? { transferId } : {}),
+      ...(batchId !== undefined ? { batchId } : {}),
+      ...(connectionId !== undefined ? { connectionId } : {}),
+    });
     return ok({ events }, events.map((event) => JSON.stringify(event)).join('\n') || 'No matching diagnostic events');
   });
 
   const batchItemSchema = z.object({
     relativePath: z.string(), size: z.number(), mtime: z.string(),
     state: z.enum(['pending', 'running', 'completed', 'skipped', 'failed', 'interrupted', 'unknown']),
-    reason: z.string().optional(), checkpointBytes: z.number(), partialRetained: z.boolean(), resumedBytes: z.number(),
+    reason: z.string().optional(), checkpointBytes: z.number(),
+    checkpointKind: z.enum(['resumable', 'cleanup']).nullable(), partialRetained: z.boolean(), resumedBytes: z.number(),
     sha256: z.string().optional(),
     error: z.object({ code: z.string(), message: z.string(), hint: z.string().optional() }).optional(),
   });
@@ -1015,7 +1089,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     allowNonAtomicNoOverwrite: z.boolean().default(false).describe('Explicit direct exclusive-create fallback; failed uploads may leave partial destination files'),
   };
   server.registerTool('sftp_batch_plan', {
-    title: '预览目录批量传输',
+    title: 'Preview a directory transfer',
     description: 'Scans one source directory against one existing destination root and returns a file manifest. No file content is transferred. Existing files are skipped by default. Symlinks and unsupported names are not followed.',
     inputSchema: batchPlanInput, outputSchema: batchOutputSchema,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -1025,7 +1099,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   });
 
   server.registerTool('sftp_batch_start', {
-    title: '开始批量传输', description: 'Runs pending files from a reviewed batch manifest. Creates missing destination subdirectories. No destination files are deleted.',
+    title: 'Start a directory transfer', description: 'Runs pending files from a reviewed batch manifest. Creates missing destination subdirectories. No destination files are deleted.',
     inputSchema: { batchId: z.string().min(1), restart: z.boolean().default(false) }, outputSchema: batchOutputSchema,
     annotations: transferAnnotations,
   }, ({ batchId, restart }) => {
@@ -1034,7 +1108,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   });
 
   server.registerTool('sftp_batch_status', {
-    title: '查看批量传输状态', description: 'Returns counts and a paged per-file manifest, including errors and resumable checkpoint sizes.',
+    title: 'Poll a directory transfer', description: 'Returns counts and a paged per-file manifest, including errors and resumable checkpoint sizes.',
     inputSchema: { batchId: z.string().min(1), offset: z.number().int().min(0).default(0), pageSize: z.number().int().min(1).max(100).default(50) },
     outputSchema: batchOutputSchema, annotations: readAnnotations,
   }, ({ batchId, offset, pageSize }) => {
@@ -1043,7 +1117,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   });
 
   server.registerTool('sftp_batch_retry', {
-    title: '重试失败项', description: 'Retries failed/interrupted files. Confirmed partial temporary files are checksum-validated and resumed; pass restart=true to discard checkpoints and restart those files from zero.',
+    title: 'Retry directory transfer items', description: 'Retries failed/interrupted files. Confirmed partial temporary files are checksum-validated and resumed; pass restart=true to discard resumable checkpoints and restart interrupted files from zero. Confirmed published files only retry temporary cleanup.',
     inputSchema: { batchId: z.string().min(1), connectionId: z.string().min(1).optional(), restart: z.boolean().default(false) },
     outputSchema: batchOutputSchema, annotations: transferAnnotations,
   }, ({ batchId, connectionId, restart }) => {
@@ -1052,7 +1126,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   });
 
   server.registerTool('sftp_batch_cancel', {
-    title: '取消批量传输', description: 'Stops scheduling new files and cancels the active file. Completed files remain. The interrupted file is resumable where its checkpoint was confirmed.',
+    title: 'Cancel a directory transfer', description: 'Stops scheduling new files and cancels the active file. Completed files remain. The interrupted file is resumable where its checkpoint was confirmed.',
     inputSchema: { batchId: z.string().min(1) }, outputSchema: batchOutputSchema,
     annotations: { ...transferAnnotations, idempotentHint: true },
   }, ({ batchId }) => {
@@ -1061,14 +1135,21 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   });
 
   server.registerTool('sftp_batch_discard', {
-    title: '丢弃批量任务', description: 'Deletes only this batch’s recorded temporary partial files, then discards its in-memory manifest. It does not delete completed destination files.',
-    inputSchema: { batchId: z.string().min(1), connectionId: z.string().min(1).optional() },
-    outputSchema: z.object({ batchId: z.string(), discarded: z.boolean() }),
+    title: 'Discard a directory transfer', description: 'Deletes only this batch’s recorded temporary partial files, then discards its in-memory manifest. Pass force=true to release the batch slot even when the remote connection is unavailable or partial cleanup fails. It does not delete completed destination files.',
+    inputSchema: {
+      batchId: z.string().min(1),
+      connectionId: z.string().min(1).optional(),
+      force: z.boolean().default(false).describe('Release the in-memory batch even if the connection is lost or partial cleanup fails'),
+    },
+    outputSchema: z.object({ batchId: z.string(), discarded: z.boolean(), uncleanedPartials: z.number().int().optional() }),
     annotations: { ...transferAnnotations, idempotentHint: true },
-  }, async ({ batchId, connectionId }, extra) => {
+  }, async ({ batchId, connectionId, force }, extra) => {
     try {
-      const result = await batches.discard(batchId, connectionId, extra.signal);
-      return ok(result, 'Batch discarded; completed files were left untouched.');
+      const result = await batches.discard(batchId, connectionId, extra.signal, force);
+      const suffix = result.uncleanedPartials
+        ? ` (${result.uncleanedPartials} partial file(s) could not be removed)`
+        : '';
+      return ok(result, `Batch discarded; completed files were left untouched.${suffix}`);
     } catch (error) { return fail(error); }
   });
 

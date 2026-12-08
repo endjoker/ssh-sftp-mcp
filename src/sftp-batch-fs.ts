@@ -5,8 +5,20 @@ import { AppError, isSftpNoSuchFile } from './errors.js';
 import { localSourceVersion, type SourceVersion } from './sftp.js';
 import { abortable, cleanupWithin } from './transfer-abort.js';
 
-type Kind = 'file' | 'directory' | 'other';
 export type Entry = { kind: 'file'; version: SourceVersion } | { kind: 'directory' | 'other' };
+
+/** A directory entry whose metadata may already be available from readdir. */
+export interface NamedEntry {
+  name: string;
+  /** undefined means the directory listing did not contain reliable metadata. */
+  entry?: Entry;
+}
+
+export interface DirectoryIndex {
+  entries: Map<string, Entry | undefined>;
+  /** The listing exceeded maxEntries; a missing name must be checked with stat. */
+  truncated: boolean;
+}
 
 function describe(stats: Stats | Awaited<ReturnType<typeof fs.lstat>>): Entry {
   if (stats.isFile()) {
@@ -15,10 +27,22 @@ function describe(stats: Stats | Awaited<ReturnType<typeof fs.lstat>>): Entry {
   return { kind: stats.isDirectory() ? 'directory' : 'other' };
 }
 
+/** readdir attributes are reused only when type, size and mtime are all reliable. */
+function describeRemoteAttrs(attrs: Stats | undefined): Entry | undefined {
+  if (!attrs || typeof attrs.mode !== 'number') return undefined;
+  if (attrs.isFile()) {
+    if (!Number.isSafeInteger(attrs.size) || attrs.size < 0 || !Number.isFinite(attrs.mtime)) return undefined;
+    return { kind: 'file', version: { size: attrs.size, mtime: attrs.mtime } };
+  }
+  return { kind: attrs.isDirectory() ? 'directory' : 'other' };
+}
+
 export interface BatchFs {
   join(root: string, ...names: string[]): string;
   stat(filename: string): Promise<Entry | undefined>;
-  names(dirname: string): AsyncIterable<string>;
+  names(dirname: string): AsyncIterable<NamedEntry>;
+  /** Optional one-shot directory snapshot used to avoid a stat per child. */
+  index?(dirname: string, maxEntries?: number): Promise<DirectoryIndex>;
   mkdir(dirname: string): Promise<void>;
   unlink(filename: string): Promise<void>;
 }
@@ -31,7 +55,7 @@ export const localBatchFs: BatchFs = {
   },
   async *names(dirname) {
     const dir = await fs.opendir(dirname);
-    for await (const entry of dir) yield entry.name;
+    for await (const entry of dir) yield { name: entry.name };
   },
   async mkdir(dirname) { await fs.mkdir(dirname); },
   async unlink(filename) {
@@ -50,6 +74,22 @@ export function remoteBatchFs(sftp: SFTPWrapper, signal: AbortSignal): BatchFs {
   };
   const voidCall = (action: (callback: (error?: Error | null) => void) => void) =>
     call<void>((callback) => action((error) => callback(error, undefined)));
+
+  const readDirectory = async (dirname: string, visit: (items: FileEntryWithStats[]) => void): Promise<void> => {
+    const handle = await call<Buffer>((done) => sftp.opendir(dirname, done));
+    try {
+      while (true) {
+        let entries: FileEntryWithStats[];
+        try { entries = await call<FileEntryWithStats[]>((done) => sftp.readdir(handle, done)); }
+        catch (error) { if ((error as { code?: number })?.code === 1) return; throw error; }
+        if (!entries.length) return;
+        visit(entries);
+      }
+    } finally {
+      if (!signal.aborted) await cleanupWithin(voidCall((done) => sftp.close(handle, done)));
+    }
+  };
+
   return {
     // Preserve the configured root spelling and avoid normalizing remote symlink/.. semantics.
     join(root, ...names) { return names.length ? root.replace(/\/$/, '') + '/' + names.join('/') : root; },
@@ -58,18 +98,43 @@ export function remoteBatchFs(sftp: SFTPWrapper, signal: AbortSignal): BatchFs {
       catch (error) { if (!isSftpNoSuchFile(error)) throw error; }
     },
     async *names(dirname) {
+      // Queue one readdir batch at a time so the generator stays bounded.
+      const pending: NamedEntry[] = [];
+      const visit = (entries: FileEntryWithStats[]): void => {
+        for (const item of entries) {
+          if (item.filename === '.' || item.filename === '..') continue;
+          const entry = describeRemoteAttrs(item.attrs);
+          pending.push(entry ? { name: item.filename, entry } : { name: item.filename });
+        }
+      };
       const handle = await call<Buffer>((done) => sftp.opendir(dirname, done));
       try {
         while (true) {
           let entries: FileEntryWithStats[];
           try { entries = await call<FileEntryWithStats[]>((done) => sftp.readdir(handle, done)); }
-          catch (error) { if ((error as { code?: number })?.code === 1) return; throw error; }
-          if (!entries.length) return;
-          for (const item of entries) if (item.filename !== '.' && item.filename !== '..') yield item.filename;
+          catch (error) { if ((error as { code?: number })?.code === 1) break; throw error; }
+          if (!entries.length) break;
+          visit(entries);
+          while (pending.length > 0) yield pending.shift()!;
         }
       } finally {
         if (!signal.aborted) await cleanupWithin(voidCall((done) => sftp.close(handle, done)));
       }
+    },
+    async index(dirname, maxEntries) {
+      const entries = new Map<string, Entry | undefined>();
+      let truncated = false;
+      await readDirectory(dirname, (items) => {
+        for (const item of items) {
+          if (item.filename === '.' || item.filename === '..') continue;
+          if (maxEntries !== undefined && entries.size >= maxEntries && !entries.has(item.filename)) {
+            truncated = true;
+            continue;
+          }
+          entries.set(item.filename, describeRemoteAttrs(item.attrs));
+        }
+      });
+      return { entries, truncated };
     },
     mkdir: (dirname) => voidCall((done) => sftp.mkdir(dirname, done)),
     async unlink(filename) {
