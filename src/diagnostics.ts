@@ -1,13 +1,19 @@
 import type { Logger } from './logger.js';
 
-const safeFields = ['connection', 'transferId', 'direction', 'state', 'bytesTransferred', 'targetState', 'tempCleaned', 'code', 'durationMs', 'batchId', 'step', 'attempt', 'phase', 'retry', 'stage', 'task'];
+const safeFields = [
+  'connection', 'viaConnection', 'legacyAlgorithms', 'transferId', 'direction', 'state',
+  'bytesTransferred', 'targetState', 'tempCleaned', 'code', 'durationMs', 'batchId',
+  'step', 'attempt', 'phase', 'retry', 'stage', 'task',
+];
 type Level = 'debug' | 'info' | 'warn' | 'error';
 type RecordValue = string | number | boolean;
 
 export interface DiagnosticsFilter {
+  level?: Level;
   transferId?: string;
   batchId?: string;
   connectionId?: string;
+  taskId?: string;
 }
 
 function matchesId(actual: unknown, expected: string): boolean {
@@ -51,9 +57,11 @@ export class Diagnostics {
   recent(limit: number, filter?: string | DiagnosticsFilter) {
     const normalized: DiagnosticsFilter = typeof filter === 'string' ? { transferId: filter } : (filter ?? {});
     return this.events.filter((entry) => {
+      if (normalized.level !== undefined && entry.level !== normalized.level) return false;
       if (normalized.transferId !== undefined && !matchesId(entry.fields['transferId'], normalized.transferId)) return false;
       if (normalized.batchId !== undefined && !matchesId(entry.fields['batchId'], normalized.batchId)) return false;
       if (normalized.connectionId !== undefined && !matchesId(entry.fields['connection'], normalized.connectionId)) return false;
+      if (normalized.taskId !== undefined && !matchesId(entry.fields['task'], normalized.taskId)) return false;
       return true;
     }).slice(-limit);
   }

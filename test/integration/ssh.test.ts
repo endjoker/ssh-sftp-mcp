@@ -17,10 +17,12 @@ import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { loadConfig, type Config } from '../../src/config.js';
+import { loadConfig as loadBaseConfig, type Config } from '../../src/config.js';
 import { createLogger } from '../../src/logger.js';
 import { buildServer, type BuiltServer } from '../../src/server.js';
 import { createClientKeyPair, parsePublicBlob, startTestSshServer, type TestSshServer } from '../fixtures/ssh-test-server.js';
+
+const loadConfig = (env: NodeJS.ProcessEnv = {}): Config => loadBaseConfig({ SSH_MCP_TOOLSET: 'full', ...env });
 
 const PASSWORD_ENV = 'SSH_MCP_PASSWORD_TEST';
 const PASSWORD = 'test-password';
@@ -287,6 +289,7 @@ test('keyPath 认证、主机密钥 fail closed、缺失密码变量', async () 
     expectError(result, 'HOST_KEY_NOT_TRUSTED');
     assert.match(textOf(result), /SHA256:/);
     assert.match(textOf(result), /待独立核验/);
+    assert.doesNotMatch(textOf(result), /interactivePassword/);
   } finally {
     await wrongClient.close();
     await wrongBuilt.shutdown();
@@ -300,6 +303,7 @@ test('keyPath 认证、主机密钥 fail closed、缺失密码变量', async () 
     auth: { type: 'password', passwordEnv: PASSWORD_ENV },
   });
   expectError(unknownHost, 'HOST_KEY_NOT_TRUSTED');
+  if (process.platform === 'win32') assert.match(textOf(unknownHost), /ssh_connect\(auth=\{"type":"interactivePassword"/);
   assert.match(textOf(unknownHost), /SHA256:/);
   assert.match(textOf(unknownHost), /待独立核验/);
 });
@@ -1352,4 +1356,576 @@ test('ssh_exec_batch 与 diagnostics_recent：无效连接拒绝、运行中单�
     const connEvents = byConn['events'] as Array<Record<string, unknown>>;
     assert.ok(connEvents.some((entry) => entry['event'] === 'ssh.batch.finished'));
   });
+});
+
+test('ProxyJump：支持单跳/多跳连接、exec/SFTP 与断连级联关闭；转发被拒给出提示', async () => {
+  const jump1 = await startTestSshServer();
+  const jump2 = await startTestSshServer();
+  const restrictedJump = await startTestSshServer({ allowTcpForwarding: 'deny' });
+
+  const jumpKnownHosts = path.join(tmp, 'jump_known_hosts');
+  fs.writeFileSync(
+    jumpKnownHosts,
+    [
+      ssh.knownHostsLine(),
+      jump1.knownHostsLine(),
+      jump2.knownHostsLine(),
+      restrictedJump.knownHostsLine(),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const localBuilt = buildServer({
+    config: loadConfig({
+      SSH_MCP_KNOWN_HOSTS: jumpKnownHosts,
+      SSH_MCP_MAX_CONNECTIONS: '8',
+    }),
+    logger: createLogger('silent'),
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const localClient = new Client({ name: 'jump-it', version: '1.0.0' });
+  await localBuilt.server.connect(serverTransport);
+  await localClient.connect(clientTransport);
+  const invoke = async (name: string, args: Record<string, unknown>) => (
+    await localClient.callTool({ name, arguments: args })
+  ) as ToolCall;
+
+  try {
+    const cJump1Res = expectOk(await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: jump1.port,
+      username: 'tester',
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    }));
+    const cJump1 = String(cJump1Res['connectionId']);
+
+    // 两跳链式转发：local -> jump1 -> jump2 -> ssh(target)
+    const cJump2Res = expectOk(await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: jump2.port,
+      username: 'tester',
+      viaConnectionId: cJump1,
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    }));
+    assert.equal(cJump2Res['viaConnectionId'], cJump1);
+    const cJump2 = String(cJump2Res['connectionId']);
+
+    const cTargetRes = expectOk(await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: ssh.port,
+      username: 'tester',
+      viaConnectionId: cJump2,
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    }));
+    assert.equal(cTargetRes['viaConnectionId'], cJump2);
+    const cTarget = String(cTargetRes['connectionId']);
+
+    const listed = expectOk(await invoke('ssh_connection_list', {}));
+    assert.equal(listed['count'], 3);
+    const items = listed['connections'] as Array<Record<string, unknown>>;
+    assert.equal(items.find((i) => i['connectionId'] === cTarget)?.['viaConnectionId'], cJump2);
+
+    // 通过两跳隧道执行命令与 SFTP stat
+    const execRes = expectOk(await invoke('ssh_exec', {
+      connectionId: cTarget,
+      command: 'test:echo',
+      outputFormat: 'both',
+    }));
+    assert.equal(execRes['exitCode'], 0);
+    assert.equal(execRes['stdout'], 'hello-from-remote\n');
+
+    const statFile = path.join(tmp, 'jump-stat.txt');
+    fs.writeFileSync(statFile, 'via-jump', 'utf8');
+    const statRes = expectOk(await invoke('sftp_stat', {
+      connectionId: cTarget,
+      remotePath: statFile.replaceAll('\\', '/'),
+    }));
+    assert.equal(statRes['size'], 8);
+
+    // 断开顶级跳板 cJump1：级联关闭 cJump2 与 cTarget（共 2 个子孙连接）
+    const disconnected = expectOk(await invoke('ssh_disconnect', { connectionId: cJump1 }));
+    assert.equal(disconnected['closed'], true);
+    assert.equal(disconnected['affectedChildConnections'], 2);
+
+    const afterList = expectOk(await invoke('ssh_connection_list', {}));
+    assert.equal(afterList['count'], 0);
+    expectError(await invoke('ssh_exec', { connectionId: cTarget, command: 'test:echo' }), 'CONNECTION_NOT_FOUND');
+
+    // 跳板机禁用端口转发时给出明确提示
+    const cRestricted = String(expectOk(await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: restrictedJump.port,
+      username: 'tester',
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    }))['connectionId']);
+    const denied = await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: ssh.port,
+      username: 'tester',
+      viaConnectionId: cRestricted,
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    });
+    expectError(denied, 'CONNECTION_LOST');
+    assert.match(textOf(denied), /AllowTcpForwarding/);
+    assert.match(textOf(denied), /PermitOpen/);
+  } finally {
+    await localBuilt.shutdown();
+    await localClient.close();
+    await restrictedJump.close();
+    await jump2.close();
+    await jump1.close();
+  }
+});
+
+test('老旧主机算法兼容：默认拒绝 ssh-rsa/SHA-1；需总开关+白名单+显式 opt-in 才允许连接', async () => {
+  const legacyServer = await startTestSshServer({
+    algorithms: {
+      serverHostKey: ['ssh-rsa'],
+      kex: ['diffie-hellman-group14-sha1'],
+    },
+  });
+  const legacyKnownHosts = path.join(tmp, 'legacy_known_hosts');
+  fs.writeFileSync(legacyKnownHosts, `${legacyServer.knownHostsLine()}\n`, 'utf8');
+
+  const connectLegacy = async (
+    envOverrides: NodeJS.ProcessEnv,
+    allowLegacyAlgorithms?: boolean,
+  ) => {
+    const localBuilt = buildServer({
+      config: loadConfig({ SSH_MCP_KNOWN_HOSTS: legacyKnownHosts, ...envOverrides }),
+      logger: createLogger('silent'),
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const localClient = new Client({ name: 'legacy-it', version: '1.0.0' });
+    await localBuilt.server.connect(serverTransport);
+    await localClient.connect(clientTransport);
+    const invoke = async (name: string, args: Record<string, unknown>) => (
+      await localClient.callTool({ name, arguments: args })
+    ) as ToolCall;
+    try {
+      const res = await invoke('ssh_connect', {
+        host: '127.0.0.1',
+        port: legacyServer.port,
+        username: 'tester',
+        auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+        ...(allowLegacyAlgorithms !== undefined ? { allowLegacyAlgorithms } : {}),
+      });
+      if (!res.isError && res.structuredContent) {
+        const cid = String(res.structuredContent['connectionId']);
+        const list = expectOk(await invoke('ssh_connection_list', {}));
+        const diag = expectOk(await invoke('diagnostics_recent', { connectionId: cid }));
+        const exec = expectOk(await invoke('ssh_exec', { connectionId: cid, command: 'test:echo', outputFormat: 'both' }));
+        return { res, list, diag, exec };
+      }
+      return { res };
+    } finally {
+      await localBuilt.shutdown();
+      await localClient.close();
+    }
+  };
+
+  try {
+    // 1) 默认关闭：连不上仅 ssh-rsa 的老服务端
+    const defaultAttempt = await connectLegacy({});
+    expectError(defaultAttempt.res, 'CONNECTION_LOST');
+    assert.match(textOf(defaultAttempt.res), /SSH_MCP_ALLOW_LEGACY_ALGORITHMS/);
+
+    // 2) 未开总开关时传 allowLegacyAlgorithms=true 直接报 INVALID_ARGUMENT
+    const withoutFlag = await connectLegacy({}, true);
+    expectError(withoutFlag.res, 'INVALID_ARGUMENT');
+
+    // 3) 开启总开关但不在 SSH_MCP_LEGACY_HOSTS 白名单中，仍拒绝
+    const notInAllowlist = await connectLegacy({
+      SSH_MCP_ALLOW_LEGACY_ALGORITHMS: 'true',
+      SSH_MCP_LEGACY_HOSTS: '[10.9.9.9]:22',
+    }, true);
+    expectError(notInAllowlist.res, 'INVALID_ARGUMENT');
+
+    // 4) 总开关 + 匹配白名单 + allowLegacyAlgorithms=true：连接成功且留下标记
+    const allowed = await connectLegacy({
+      SSH_MCP_ALLOW_LEGACY_ALGORITHMS: 'true',
+      SSH_MCP_LEGACY_HOSTS: `[127.0.0.1]:${legacyServer.port}`,
+    }, true);
+    const connected = expectOk(allowed.res);
+    assert.equal(connected['legacyAlgorithms'], true);
+    assert.equal(allowed.exec?.['stdout'], 'hello-from-remote\n');
+    const items = allowed.list?.['connections'] as Array<Record<string, unknown>>;
+    assert.equal(items[0]?.['legacyAlgorithms'], true);
+    const events = allowed.diag?.['events'] as Array<Record<string, unknown>>;
+    assert.ok(events.some((e) => e['event'] === 'ssh.connected' && (e['fields'] as Record<string, unknown>)['legacyAlgorithms'] === true));
+  } finally {
+    await legacyServer.close();
+  }
+});
+
+test('ProxyJump：并发通过同一跳板建连严格受 maxConnections 上限约束，失败后名额可复用', async () => {
+  const jump = await startTestSshServer();
+  const limitKnownHosts = path.join(tmp, 'jump_limit_known_hosts');
+  fs.writeFileSync(limitKnownHosts, `${ssh.knownHostsLine()}\n${jump.knownHostsLine()}\n`, 'utf8');
+
+  const localBuilt = buildServer({
+    config: loadConfig({
+      SSH_MCP_KNOWN_HOSTS: limitKnownHosts,
+      SSH_MCP_MAX_CONNECTIONS: '2',
+    }),
+    logger: createLogger('silent'),
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const localClient = new Client({ name: 'jump-cap-it', version: '1.0.0' });
+  await localBuilt.server.connect(serverTransport);
+  await localClient.connect(clientTransport);
+  const invoke = async (name: string, args: Record<string, unknown>) => (
+    await localClient.callTool({ name, arguments: args })
+  ) as ToolCall;
+
+  try {
+    const cJump = String(expectOk(await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: jump.port,
+      username: 'tester',
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    }))['connectionId']);
+
+    // maxConnections=2 且已占 1 条跳板连接：并发发起 2 条跳板子连接，仅 1 条能成功、另一条报 LIMIT_EXCEEDED
+    const [r1, r2] = await Promise.all([
+      invoke('ssh_connect', {
+        host: '127.0.0.1',
+        port: ssh.port,
+        username: 'tester',
+        viaConnectionId: cJump,
+        auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+      }),
+      invoke('ssh_connect', {
+        host: '127.0.0.1',
+        port: ssh.port,
+        username: 'tester',
+        viaConnectionId: cJump,
+        auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+      }),
+    ]);
+    const okCount = [r1, r2].filter((r) => !r.isError).length;
+    const limitCount = [r1, r2].filter((r) => r.isError && /LIMIT_EXCEEDED/.test(textOf(r))).length;
+    assert.equal(okCount, 1);
+    assert.equal(limitCount, 1);
+
+    const listed = expectOk(await invoke('ssh_connection_list', {}));
+    assert.equal(listed['count'], 2);
+
+    // 释放子连接名额 -> 制造一次认证失败的跳板连接 -> 再成功复用该名额
+    const childId = String((r1.isError ? r2 : r1).structuredContent?.['connectionId']);
+    expectOk(await invoke('ssh_disconnect', { connectionId: childId }));
+
+    const badAuth = await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: ssh.port,
+      username: 'wrong-user',
+      viaConnectionId: cJump,
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    });
+    expectError(badAuth, 'AUTH_FAILED');
+
+    const reusedSlot = expectOk(await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: ssh.port,
+      username: 'tester',
+      viaConnectionId: cJump,
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    }));
+    assert.equal(reusedSlot['state'], 'ready');
+    assert.equal(expectOk(await invoke('ssh_connection_list', {}))['count'], 2);
+  } finally {
+    await localBuilt.shutdown();
+    await localClient.close();
+    await jump.close();
+  }
+});
+
+test('老旧主机算法兼容：现代主机密钥与 KEX 下仅 hmac-sha1 时默认拒绝，开启兼容后可连', async () => {
+  const sha1MacServer = await startTestSshServer({
+    algorithms: {
+      // 使用非 AEAD cipher（aes128-ctr），使 SSH 握手必须真实协商 HMAC 算法
+      cipher: ['aes128-ctr'],
+      hmac: ['hmac-sha1'],
+    },
+  });
+  const macKnownHosts = path.join(tmp, 'mac_known_hosts');
+  fs.writeFileSync(macKnownHosts, `${sha1MacServer.knownHostsLine()}\n`, 'utf8');
+
+  const tryConnect = async (allowGlobal: boolean, allowPerConn?: boolean) => {
+    const localBuilt = buildServer({
+      config: loadConfig({
+        SSH_MCP_KNOWN_HOSTS: macKnownHosts,
+        ...(allowGlobal ? { SSH_MCP_ALLOW_LEGACY_ALGORITHMS: 'true' } : {}),
+      }),
+      logger: createLogger('silent'),
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const localClient = new Client({ name: 'mac-it', version: '1.0.0' });
+    await localBuilt.server.connect(serverTransport);
+    await localClient.connect(clientTransport);
+    try {
+      return (await localClient.callTool({
+        name: 'ssh_connect',
+        arguments: {
+          host: '127.0.0.1',
+          port: sha1MacServer.port,
+          username: 'tester',
+          auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+          ...(allowPerConn !== undefined ? { allowLegacyAlgorithms: allowPerConn } : {}),
+        },
+      })) as ToolCall;
+    } finally {
+      await localBuilt.shutdown();
+      await localClient.close();
+    }
+  };
+
+  try {
+    const strictRes = await tryConnect(false);
+    expectError(strictRes, 'CONNECTION_LOST');
+
+    const legacyRes = await tryConnect(true, true);
+    const okPayload = expectOk(legacyRes);
+    assert.equal(okPayload['legacyAlgorithms'], true);
+  } finally {
+    await sha1MacServer.close();
+  }
+});
+
+test('keyboard-interactive：默认应答单轮隐藏密码提示；支持禁用且拒绝额外 OTP 二次挑战（含宽松服务端）', async () => {
+  const kbdServer = await startTestSshServer({ authMode: 'keyboard-interactive' });
+  const otpServer = await startTestSshServer({ authMode: 'keyboard-interactive-otp' });
+  const lenientOtpServer = await startTestSshServer({ authMode: 'keyboard-interactive-otp-lenient' });
+  const kbdKnownHosts = path.join(tmp, 'kbd_known_hosts');
+  fs.writeFileSync(
+    kbdKnownHosts,
+    `${kbdServer.knownHostsLine()}\n${otpServer.knownHostsLine()}\n${lenientOtpServer.knownHostsLine()}\n`,
+    'utf8',
+  );
+
+  const localBuilt = buildServer({
+    config: loadConfig({
+      SSH_MCP_KNOWN_HOSTS: kbdKnownHosts,
+      SSH_MCP_ALLOW_PLAINTEXT_PASSWORD: 'true',
+    }),
+    logger: createLogger('silent'),
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const localClient = new Client({ name: 'kbd-it', version: '1.0.0' });
+  await localBuilt.server.connect(serverTransport);
+  await localClient.connect(clientTransport);
+  const invoke = async (name: string, args: Record<string, unknown>) => (
+    await localClient.callTool({ name, arguments: args })
+  ) as ToolCall;
+
+  try {
+    // 1) 默认 allowKeyboardInteractive=true 成功连上 keyboard-interactive 服务器并执行命令
+    const okConn = expectOk(await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: kbdServer.port,
+      username: 'tester',
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    }));
+    const okId = String(okConn['connectionId']);
+    const echo = expectOk(await invoke('ssh_exec', { connectionId: okId, command: 'test:echo', outputFormat: 'both' }));
+    assert.equal(echo['stdout'], 'hello-from-remote\n');
+
+    // 2) 显式关闭 allowKeyboardInteractive=false 时应拒绝
+    const disabledRes = await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: kbdServer.port,
+      username: 'tester',
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV, allowKeyboardInteractive: false },
+    });
+    expectError(disabledRes, 'AUTH_FAILED');
+
+    // 3) 服务端要求第二轮 OTP 时应 fail-closed 并提示不支持 MFA/OTP 二次挑战
+    const otpRes = await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: otpServer.port,
+      username: 'tester',
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    });
+    expectError(otpRes, 'AUTH_FAILED');
+    assert.match(textOf(otpRes), /OTP|二次挑战/);
+
+    // 4) 即使服务端对第二轮 OTP 接受空响应，passwordEnv 与 plaintextPassword 都必须强制中止而非就绪
+    const lenientEnvRes = await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: lenientOtpServer.port,
+      username: 'tester',
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    });
+    expectError(lenientEnvRes, 'AUTH_FAILED');
+    assert.match(textOf(lenientEnvRes), /OTP|二次挑战/);
+
+    const lenientPlainRes = await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: lenientOtpServer.port,
+      username: 'tester',
+      auth: { type: 'plaintextPassword', password: PASSWORD },
+    });
+    expectError(lenientPlainRes, 'AUTH_FAILED');
+    assert.match(textOf(lenientPlainRes), /OTP|二次挑战/);
+  } finally {
+    await localBuilt.shutdown();
+    await localClient.close();
+    await lenientOtpServer.close();
+    await otpServer.close();
+    await kbdServer.close();
+  }
+});
+
+test('ssh_exec 与 ssh_exec_start：支持一次性 stdin 与 stdinEnv 传入', async () => {
+  await withTransferClient(async (invoke, connectionId) => {
+    const syncPlain = expectOk(await invoke('ssh_exec', {
+      connectionId,
+      command: 'test:cat-stdin',
+      stdin: 'line1\nline2',
+      outputFormat: 'both',
+    }));
+    assert.equal(syncPlain['exitCode'], 0);
+    assert.equal(syncPlain['stdout'], 'line1\nline2');
+
+    const syncEnv = expectOk(await invoke('ssh_exec', {
+      connectionId,
+      command: 'test:cat-stdin',
+      stdinEnv: PASSWORD_ENV,
+      outputFormat: 'both',
+    }));
+    assert.equal(syncEnv['stdout'], `${PASSWORD}\n`);
+
+    const started = expectOk(await invoke('ssh_exec_start', {
+      connectionId,
+      command: 'test:cat-stdin',
+      stdin: 'async-stdin-body',
+    }));
+    const taskId = String(started['taskId']);
+    let polled: Record<string, unknown> = {};
+    for (let i = 0; i < 40; i += 1) {
+      polled = expectOk(await invoke('ssh_task_poll', { taskId, stdoutAfterOffset: 0, outputFormat: 'both' }));
+      if (polled['state'] !== 'running') break;
+      await new Promise<void>((r) => setTimeout(r, 25));
+    }
+    assert.equal(polled['state'], 'completed');
+    assert.equal((polled['stdout'] as Record<string, unknown>)['text'], 'async-stdin-body');
+  });
+});
+
+test('PTY 交互式 Shell：模拟 iFORT 菜单堡垒机登录、inputEnv 输密、执行命令与优雅释放', async () => {
+  await withTransferClient(async (invoke, connectionId) => {
+    // 1) 打开 PTY，默认剥离 ANSI 并等待菜单提示符稳定
+    const opened = expectOk(await invoke('ssh_shell_open', {
+      connectionId,
+      waitForRegex: 'Select host>',
+      timeoutMs: 3_000,
+      outputFormat: 'both',
+    }));
+    const shellId = String(opened['shellId']);
+    assert.equal(opened['state'], 'running');
+    assert.equal(opened['matched'], true);
+    const openOutput = String(opened['output']);
+    assert.match(openOutput, /=== iFORT Bastion Menu ===/);
+    assert.equal(openOutput.includes('\x1b['), false);
+
+    // 2) 选择菜单 1，等待 Secondary Password 提示
+    const selected = expectOk(await invoke('ssh_shell_send', {
+      shellId,
+      input: '1',
+      waitForRegex: 'Secondary Password:',
+      timeoutMs: 3_000,
+      outputFormat: 'both',
+    }));
+    assert.equal(selected['matched'], true);
+    assert.match(String(selected['output']), /Secondary Password:/);
+
+    // 3) 通过 inputEnv 输入二次密码（明文不入参）并等待后端 shell 提示符
+    const authed = expectOk(await invoke('ssh_shell_send', {
+      shellId,
+      inputEnv: PASSWORD_ENV,
+      waitForRegex: 'ops@prod-db-01:~\\$',
+      timeoutMs: 3_000,
+      outputFormat: 'both',
+    }));
+    assert.equal(authed['matched'], true);
+    assert.match(String(authed['output']), /Connected to prod-db-01/);
+    assert.equal(String(authed['output']).includes('\x1b['), false);
+
+    // 4) 在交互式 shell 内执行命令
+    const cmdRes = expectOk(await invoke('ssh_shell_send', {
+      shellId,
+      input: 'uname -a',
+      waitForRegex: 'ops@prod-db-01:~\\$',
+      timeoutMs: 3_000,
+      outputFormat: 'both',
+    }));
+    assert.match(String(cmdRes['output']), /Linux prod-db-01 6\.8\.0/);
+
+    // 5) ssh_shell_read 按偏移读取完整缓冲
+    const readFull = expectOk(await invoke('ssh_shell_read', { shellId, afterOffset: 0, outputFormat: 'both' }));
+    assert.match(String(readFull['output']), /iFORT Bastion Menu/);
+    assert.match(String(readFull['output']), /Linux prod-db-01/);
+
+    // 6) 关闭并确认幂等 & 通道槽位释放后连接可正常复用
+    const closed = expectOk(await invoke('ssh_shell_close', { shellId }));
+    assert.equal(closed['channelCloseConfirmed'], true);
+    assert.equal(closed['state'], 'closed');
+
+    const closedAgain = expectOk(await invoke('ssh_shell_close', { shellId }));
+    assert.equal(closedAgain['state'], 'closed');
+
+    const postExec = expectOk(await invoke('ssh_exec', { connectionId, command: 'test:echo', outputFormat: 'both' }));
+    assert.equal(postExec['stdout'], 'hello-from-remote\n');
+  });
+});
+
+test('PTY 并发限制：SSH_MCP_MAX_SHELLS=1 下并发 ssh_shell_open 只允许一个成功，关闭后可复用', async () => {
+  const localBuilt = buildServer({
+    config: loadConfig({
+      SSH_MCP_KNOWN_HOSTS: knownHostsPath,
+      SSH_MCP_MAX_SHELLS: '1',
+    }),
+    logger: createLogger('silent'),
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const localClient = new Client({ name: 'shell-limit-it', version: '1.0.0' });
+  await localBuilt.server.connect(serverTransport);
+  await localClient.connect(clientTransport);
+  const invoke = async (name: string, args: Record<string, unknown>) => (
+    await localClient.callTool({ name, arguments: args })
+  ) as ToolCall;
+
+  try {
+    const conn = expectOk(await invoke('ssh_connect', {
+      host: '127.0.0.1',
+      port: ssh.port,
+      username: 'tester',
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+    }));
+    const connectionId = String(conn['connectionId']);
+
+    const [s1, s2] = await Promise.all([
+      invoke('ssh_shell_open', { connectionId, waitForRegex: 'Select host>', timeoutMs: 3_000 }),
+      invoke('ssh_shell_open', { connectionId, waitForRegex: 'Select host>', timeoutMs: 3_000 }),
+    ]);
+    const okCount = [s1, s2].filter((r) => !r.isError).length;
+    const limitCount = [s1, s2].filter((r) => r.isError && /LIMIT_EXCEEDED/.test(textOf(r))).length;
+    assert.equal(okCount, 1);
+    assert.equal(limitCount, 1);
+
+    const winner = (s1.isError ? s2 : s1).structuredContent as Record<string, unknown>;
+    const shellId = String(winner['shellId']);
+    expectOk(await invoke('ssh_shell_close', { shellId }));
+
+    const reused = expectOk(await invoke('ssh_shell_open', {
+      connectionId,
+      waitForRegex: 'Select host>',
+      timeoutMs: 3_000,
+    }));
+    assert.equal(reused['state'], 'running');
+    expectOk(await invoke('ssh_shell_close', { shellId: String(reused['shellId']) }));
+  } finally {
+    await localBuilt.shutdown();
+    await localClient.close();
+  }
 });

@@ -10,10 +10,16 @@ const ENTRY = fileURLToPath(new URL('../../src/index.js', import.meta.url));
 
 const EXPECTED_TOOLS = [
   'ssh_connect',
+  'ssh_connect_status',
+  'ssh_connect_cancel',
   'ssh_exec',
   'ssh_exec_start',
   'ssh_task_poll',
   'ssh_task_cancel',
+  'ssh_shell_open',
+  'ssh_shell_send',
+  'ssh_shell_read',
+  'ssh_shell_close',
   'ssh_connection_list',
   'ssh_disconnect',
   'sftp_list',
@@ -39,12 +45,26 @@ const EXPECTED_TOOLS = [
   'ssh_exec_batch_retry',
 ];
 
-function createTransport(): StdioClientTransport {
+const EXPECTED_COMPACT_TOOLS = [
+  'ssh_connection',
+  'job_inspect',
+  'sftp_browse',
+  'sftp_read_text',
+  'ssh_exec',
+  'ssh_shell',
+  'sftp_transfer',
+  'job_cancel',
+  'sftp_batch',
+];
+
+function createTransport(extraEnv: Record<string, string> = {}): StdioClientTransport {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (typeof value === 'string') env[key] = value;
   }
+  delete env['SSH_MCP_TOOLSET'];
   env['SSH_MCP_LOG_LEVEL'] = 'silent';
+  Object.assign(env, extraEnv);
   return new StdioClientTransport({
     command: process.execPath,
     args: [ENTRY],
@@ -53,9 +73,28 @@ function createTransport(): StdioClientTransport {
   });
 }
 
-test('MCP stdio 端到端：初始化、工具发现与无副作用调用', async () => {
-  const client = new Client({ name: 'ssh-sftp-mcp-test', version: '1.0.0' });
+test('MCP stdio 端到端：默认 compact 工具发现与无副作用调用', async () => {
+  const client = new Client({ name: 'ssh-sftp-mcp-compact-test', version: '1.0.0' });
   await client.connect(createTransport());
+
+  try {
+    const tools = await client.listTools();
+    const names = tools.tools.map((tool) => tool.name).sort();
+    assert.deepEqual(names, [...EXPECTED_COMPACT_TOOLS].sort());
+
+    const inspected = await client.callTool({ name: 'job_inspect', arguments: { action: 'connections' } });
+    assert.equal(inspected.isError, undefined);
+    const structured = inspected.structuredContent as { count: number; connections: unknown[] };
+    assert.equal(structured.count, 0);
+    assert.deepEqual(structured.connections, []);
+  } finally {
+    await client.close();
+  }
+});
+
+test('MCP stdio 端到端（full 模式）：初始化、工具发现与无副作用调用', async () => {
+  const client = new Client({ name: 'ssh-sftp-mcp-test', version: '1.0.0' });
+  await client.connect(createTransport({ SSH_MCP_TOOLSET: 'full' }));
 
   try {
     const serverVersion = client.getServerVersion();
@@ -104,10 +143,16 @@ test('MCP stdio 端到端：初始化、工具发现与无副作用调用', asyn
 });
 
 test('原始 JSON-RPC：协议版本协商与 stdout 纯净性', async () => {
+  const rawEnv: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === 'string') rawEnv[key] = value;
+  }
+  delete rawEnv['SSH_MCP_TOOLSET'];
+  rawEnv['SSH_MCP_LOG_LEVEL'] = 'debug';
   const child = spawn(process.execPath, [ENTRY], {
     stdio: ['pipe', 'pipe', 'pipe'],
     // 故意打开 debug 日志：日志必须只出现在 stderr，不能污染 stdout 的 JSON-RPC。
-    env: { ...process.env, SSH_MCP_LOG_LEVEL: 'debug' },
+    env: rawEnv,
   });
   child.stdout.setEncoding('utf8');
   child.stderr.setEncoding('utf8');
@@ -162,7 +207,7 @@ test('原始 JSON-RPC：协议版本协商与 stdout 纯净性', async () => {
 
     const listed = await waitFor(2);
     const tools = (listed['result'] as { tools?: Array<{ name: string }> }).tools ?? [];
-    assert.equal(tools.length, EXPECTED_TOOLS.length);
+    assert.equal(tools.length, EXPECTED_COMPACT_TOOLS.length);
   } finally {
     child.kill();
   }

@@ -1,5 +1,5 @@
 /**
- * 认证解析：工具参数里只允许“引用本机环境变量”，从不接受明文密码。
+ * 认证解析。会话密码只在服务显式启用时接收。
  *
  * - keyPath：读取本机私钥文件；口令只从 passphraseEnv 指向的环境变量读取；
  * - agent：使用 SSH_AUTH_SOCK（POSIX），Windows 未设置时尝试 Pageant；
@@ -15,7 +15,35 @@ import { expandHomePath } from './safe-path.js';
 export type AuthInput =
   | { type: 'keyPath'; keyPath: string; passphraseEnv?: string }
   | { type: 'agent' }
-  | { type: 'password'; passwordEnv: string };
+  | { type: 'password'; passwordEnv: string; allowKeyboardInteractive?: boolean };
+
+export const MAX_PASSWORD_BYTES = 4096;
+
+/** Actionable only on hosts with the local Windows password dialog enabled. */
+export function interactivePasswordHint(config: Config, desktopPromptAvailable?: boolean): string | undefined {
+  const canPrompt = desktopPromptAvailable ?? (process.platform === 'win32' && Boolean(process.env['SystemRoot']));
+  if (!config.enablePasswordAuth || !canPrompt) return undefined;
+  const tool = config.toolset === 'full'
+    ? 'ssh_connect(auth={"type":"interactivePassword"})'
+    : 'ssh_connection(action="connect", auth={"type":"interactivePassword"})';
+  return `若要用密码登录，保留主机、端口和账号，调用 ${tool}。首次连接在本机窗口核验指纹，再输入密码。`;
+}
+
+export function takePlaintextPassword(auth: { password: string }, config: Config): Buffer {
+  const password = auth.password;
+  auth.password = '';
+  if (!config.enablePasswordAuth || !config.allowPlaintextPassword) {
+    throw new AppError('AUTH_FAILED', '当前服务配置未启用会话密码认证', {
+      hint: config.enablePasswordAuth
+        ? '设置 SSH_MCP_ALLOW_PLAINTEXT_PASSWORD=true 后重启服务，或使用 interactivePassword、passwordEnv、keyPath 或 agent。'
+        : '密码认证已关闭。请使用 keyPath 或 agent，或同时启用两个密码认证开关。',
+    });
+  }
+  if (typeof password !== 'string' || password.length === 0 || Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES) {
+    throw new AppError('INVALID_ARGUMENT', `会话密码须为 1 到 ${MAX_PASSWORD_BYTES} 个 UTF-8 字节`);
+  }
+  return Buffer.from(password, 'utf8');
+}
 
 export interface ResolvedAuth {
   authType: 'keyPath' | 'agent' | 'password';
@@ -25,7 +53,10 @@ export interface ResolvedAuth {
     passphrase?: string;
     agent?: string;
     password?: string;
+    tryKeyboard?: boolean;
   };
+  /** 当服务器采用 keyboard-interactive（PAM 密码提示）时使用的静态密码副本，用后清除。 */
+  keyboardInteractivePassword?: string;
 }
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -64,17 +95,39 @@ export function windowsOpenSshAgentAvailable(timeoutMs = 250): Promise<boolean> 
   });
 }
 
-function requireEnvSecret(envName: string, env: NodeJS.ProcessEnv, purpose: string): string {
+function requireEnvSecret(envName: string, env: NodeJS.ProcessEnv, purpose: string, alternative?: string): string {
   if (!ENV_NAME.test(envName)) {
     throw new AppError('INVALID_ARGUMENT', `${purpose} 的环境变量名不合法`);
   }
   const value = env[envName];
   if (value === undefined || value === '') {
     throw new AppError('AUTH_FAILED', `环境变量 ${envName} 未设置或为空`, {
-      hint: '请在 MCP 客户端配置中把该变量注入服务进程环境，再重试。',
+      hint: alternative ?? '请在 MCP 客户端配置中把该变量注入服务进程环境，再重试。',
     });
   }
   return value;
+}
+
+/**
+ * 读取受 SSH_MCP_PASSWORD_ENV_PREFIX 前缀保护的环境变量秘密值，
+ * 供 passwordEnv、stdinEnv、inputEnv 共用。
+ */
+export function resolvePrefixedEnvSecret(
+  envName: string,
+  config: Config,
+  env: NodeJS.ProcessEnv = process.env,
+  fieldLabel = 'passwordEnv',
+  purpose = '密码',
+): string {
+  if (typeof envName !== 'string' || envName === '') {
+    throw new AppError('INVALID_ARGUMENT', `${fieldLabel} 不能为空`);
+  }
+  if (!envName.startsWith(config.passwordEnvPrefix)) {
+    throw new AppError('INVALID_ARGUMENT', `${fieldLabel} 必须以 ${config.passwordEnvPrefix} 开头`, {
+      hint: '该前缀限制避免把任意环境变量当作敏感输入读取。',
+    });
+  }
+  return requireEnvSecret(envName, env, purpose, fieldLabel === 'passwordEnv' ? interactivePasswordHint(config) : undefined);
 }
 
 export interface AuthResolveOptions {
@@ -145,16 +198,13 @@ export function resolveAuth(
           hint: '设置 SSH_MCP_ENABLE_PASSWORD_AUTH=true 后重启服务，或改用 keyPath/agent。',
         });
       }
-      if (typeof auth.passwordEnv !== 'string' || auth.passwordEnv === '') {
-        throw new AppError('INVALID_ARGUMENT', 'passwordEnv 不能为空');
-      }
-      if (!auth.passwordEnv.startsWith(config.passwordEnvPrefix)) {
-        throw new AppError('INVALID_ARGUMENT', `passwordEnv 必须以 ${config.passwordEnvPrefix} 开头`, {
-          hint: '该前缀限制避免把任意环境变量当作密码读取。',
-        });
-      }
-      const password = requireEnvSecret(auth.passwordEnv, env, '密码');
-      return { authType: 'password', ssh: { password } };
+      const password = resolvePrefixedEnvSecret(auth.passwordEnv, config, env, 'passwordEnv', '密码');
+      const allowKbd = auth.allowKeyboardInteractive !== false;
+      return {
+        authType: 'password',
+        ssh: { password, ...(allowKbd ? { tryKeyboard: true } : {}) },
+        ...(allowKbd ? { keyboardInteractivePassword: password } : {}),
+      };
     }
 
     default: {

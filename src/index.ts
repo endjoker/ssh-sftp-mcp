@@ -20,12 +20,29 @@ const HELP = `ssh-sftp-mcp ${SERVER_VERSION} — 独立 SSH/SFTP MCP 服务（st
   ssh-sftp-mcp --help     输出本帮助
 
 主要环境变量:
+  SSH_MCP_TOOLSET                     工具集模式：compact(9) / core(8) / readonly(4) / full(34)（默认 compact）
   SSH_MCP_KNOWN_HOSTS                 known_hosts 路径（默认 ~/.ssh/known_hosts；不可关闭校验）
-  SSH_MCP_ENABLE_PASSWORD_AUTH        是否允许 passwordEnv 认证（默认 true）
+  SSH_MCP_SSH_CONFIG                  SSH 客户端配置路径，用于别名解析（默认 ~/.ssh/config）
+  SSH_MCP_HOST_ALLOWLIST              允许连接的主机白名单，逗号分隔支持通配符（默认不限）
+  SSH_MCP_LOCAL_ROOTS                 允许本地 SFTP 访问的根目录白名单，逗号分隔（默认不限）
+  SSH_MCP_REMOTE_ROOTS                允许远端 SFTP 访问的根目录白名单，逗号分隔（默认不限）
+  SSH_MCP_ENABLE_PASSWORD_AUTH        总密码认证开关（默认 true）
+  SSH_MCP_ALLOW_PLAINTEXT_PASSWORD    是否允许在工具参数中提交会话密码（默认 false）
   SSH_MCP_PASSWORD_ENV_PREFIX         允许的密码变量名前缀（默认 SSH_MCP_PASSWORD_）
+  SSH_MCP_ALLOW_LEGACY_ALGORITHMS     是否允许按需启用老旧 SHA-1/CBC SSH 算法（默认 false）
+  SSH_MCP_LEGACY_HOSTS                允许使用老旧算法的主机白名单，逗号分隔（默认空表示不限）
   SSH_MCP_MAX_CONNECTIONS             最大并发 SSH 连接数（默认 8）
+  SSH_MCP_MAX_SHELLS                  最大并发 PTY 交互式 Shell 数（默认 4）
   SSH_MCP_MAX_ACTIVE_TRANSFERS        最大并发 SFTP 传输数（默认 2）
   SSH_MCP_MAX_CHANNELS_PER_CONNECTION 每连接最大活动通道数（默认 4）
+  SSH_MCP_SFTP_IDLE_TIMEOUT_MS        共享 SFTP 通道空闲回收超时（默认 30000）
+  SSH_MCP_DIR_CACHE_TTL_MS            目录分页快照存活时间（默认 30000）
+  SSH_MCP_DIR_CACHE_MAX_ENTRIES       目录分页快照最大条目数（默认 20000）
+  SSH_MCP_DIR_CACHE_MAX_BYTES         目录分页快照最大内存字节（默认 16777216）
+  SSH_MCP_TOTAL_OUTPUT_BUFFER_BYTES   全局任务输出缓冲总预算字节（默认 134217728）
+  SSH_MCP_MAX_RETAINED_TASKS          最多保留历史任务数（默认 128）
+  SSH_MCP_MAX_RETAINED_SHELLS         最多保留已关闭 PTY 数（默认 32）
+  SSH_MCP_BG_TASK_TIMEOUT_MS          compact/core 模式下 ssh_exec 自动转后台默认总时限（默认 300000）
   SSH_MCP_TRANSFER_TIMEOUT_MS         单次传输时限（默认 3600000）
   SSH_MCP_TRANSFER_RATE_LIMIT_BPS     传输限速，0 表示不限（默认 0）
   SSH_MCP_READ_TEXT_MAX_BYTES         sftp_read_text 单次上限（默认 262144）
@@ -116,6 +133,7 @@ async function main(): Promise<void> {
   await built.server.connect(transport);
   logger.info('server.ready', {
     version: SERVER_VERSION,
+    toolset: config.toolset,
     protocolTarget: TARGET_PROTOCOL_VERSION,
     passwordAuth: config.enablePasswordAuth,
     maxConnections: config.maxConnections,

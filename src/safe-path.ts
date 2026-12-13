@@ -46,6 +46,56 @@ export function normalizeLocalPath(input: string): string {
   return resolved;
 }
 
+/**
+ * 将路径解析为真实物理路径（逐级回溯到最近存在的祖先目录再 realpath），
+ * 用于阻止通过软链接目录逃逸出本地根目录白名单。
+ * 遇到 EACCES/ELOOP/EPERM 等非 ENOENT/ENOTDIR 错误时按 fail-closed 拒绝，避免放行未知符号链接。
+ */
+function resolveRealPathWithTail(target: string): string {
+  const abs = path.resolve(target);
+  const tail: string[] = [];
+  let cursor = abs;
+  while (true) {
+    try {
+      const realBase = fs.realpathSync(cursor);
+      return tail.length === 0 ? realBase : path.join(realBase, ...tail.reverse());
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        throw new AppError('POLICY_DENIED', `无法安全解析本地路径真实位置（${code ?? 'UNKNOWN'}）：${target}`, {
+          cause: error,
+          hint: '检查目录权限或符号链接循环；为防止越权逃逸，无法确认真实路径时默认拒绝。',
+        });
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return abs;
+      tail.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+function isWithinLocalRoot(targetReal: string, rootReal: string): boolean {
+  const normTarget = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
+  const normRoot = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal;
+  const rel = path.relative(normRoot, normTarget);
+  if (rel === '') return true;
+  return !rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel);
+}
+
+/** 可选本地 SFTP 路径白名单校验（含软链接逃逸防护）。 */
+export function assertLocalPathAllowed(localPath: string, localRoots: readonly string[]): void {
+  if (localRoots.length === 0) return;
+  const targetReal = resolveRealPathWithTail(localPath);
+  for (const root of localRoots) {
+    const rootReal = resolveRealPathWithTail(root);
+    if (isWithinLocalRoot(targetReal, rootReal)) return;
+  }
+  throw new AppError('POLICY_DENIED', `本地路径超出 SSH_MCP_LOCAL_ROOTS 允许范围：${localPath}`, {
+    hint: '仅允许访问配置在 SSH_MCP_LOCAL_ROOTS 下的本地路径（禁止软链接逃逸）。',
+  });
+}
+
 export interface TargetState {
   exists: boolean;
   isSymlink: boolean;

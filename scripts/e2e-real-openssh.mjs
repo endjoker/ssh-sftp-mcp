@@ -44,6 +44,7 @@ fs.writeFileSync(clientKeyPath, Buffer.from(CLIENT_KEY_B64, 'base64'), { mode: 0
 
 const config = loadConfig({
   ...process.env,
+  SSH_MCP_TOOLSET: 'full',
   SSH_MCP_KNOWN_HOSTS: knownHosts,
   SSH_MCP_LOG_LEVEL: 'silent',
   SSH_MCP_TRANSFER_TIMEOUT_MS: '60000',

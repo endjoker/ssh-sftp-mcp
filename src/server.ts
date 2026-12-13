@@ -9,8 +9,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { Config } from './config.js';
 import { ConnectionManager } from './connection-manager.js';
+import { takePlaintextPassword } from './credentials.js';
 import { toToolError } from './errors.js';
+import { InteractiveConnections, type InteractiveStatus } from './interactive-connect.js';
 import type { Logger } from './logger.js';
+import { formatDataLostWarning, OutputBufferBudget } from './offset-buffer.js';
+import { promptForPassword, type CredentialPrompt } from './password-dialog.js';
 import { resolveTimeoutMs } from './policy.js';
 import { SftpService, type TransferParams } from './sftp.js';
 import { TransferManager, type Direction } from './transfer-manager.js';
@@ -19,55 +23,52 @@ import { SftpBatches } from './sftp-batches.js';
 import { CommandBatches } from './command-batches.js';
 import { execCommand } from './ssh-exec.js';
 import { TaskManager } from './task-manager.js';
+import { ShellManager } from './shell-manager.js';
+import { compactInstructionsFor, registerCompactTools } from './compact-tools.js';
+import {
+  buildConnectPayload,
+  buildErrorResponse,
+  buildFullAuthSchema,
+  buildSyncTransferErrorResponse,
+  filterDisabledAuthInToolsList,
+  formatBatchPlanManifest,
+  formatConnectSuccessText,
+  okResult as ok,
+  renderStreams,
+  resolveAuthCapabilities,
+  taskUnifiedSemantics,
+  transferUnifiedSemantics,
+  type AuthCapabilities,
+  type ErrorRecoveryContext,
+} from './tool-helpers.js';
 
 export const SERVER_NAME = 'ssh-sftp-mcp';
 export const SERVER_VERSION = '0.1.0';
 /** 固定 SDK 支持的协议版本；2026-07-28 不在 @modelcontextprotocol/sdk@1.32.2 支持范围。 */
 export const TARGET_PROTOCOL_VERSION = '2025-11-25';
 
-const text = (value: string): { type: 'text'; text: string } => ({ type: 'text', text: value });
+const authSchema = buildFullAuthSchema(true);
 
-/**
- * 默认在文本中呈现命令输出，方便仅使用 content 的客户端。
- */
-function renderStreams(stdout: string, stderr: string): string {
-  const parts: string[] = [];
-  if (stdout !== '') parts.push(stdout);
-  if (stderr !== '') parts.push(`--- stderr ---\n${stderr}`);
-  return parts.join('\n');
+function installDynamicAuthToolsListFilter(server: McpServer, caps: AuthCapabilities, logger: Logger): void {
+  const internal = server.server as unknown as {
+    _requestHandlers?: Map<string, (request: unknown, extra: unknown) => Promise<unknown>>;
+  };
+  const orig = internal._requestHandlers?.get('tools/list');
+  if (!orig || !internal._requestHandlers) {
+    logger.warn('server.tools_list_filter_unavailable', { reason: 'sdk_request_handlers_missing' });
+    return;
+  }
+  internal._requestHandlers.set('tools/list', async (request, extra) => {
+    const res = await orig(request, extra);
+    if (res && typeof res === 'object' && 'tools' in res) {
+      return filterDisabledAuthInToolsList(
+        res as { tools?: Array<{ name?: string; inputSchema?: Record<string, unknown> }> },
+        caps.enabledTypes,
+      );
+    }
+    return res;
+  });
 }
-
-function ok(structured: Record<string, unknown>, summary: string) {
-  return { content: [text(summary)], structuredContent: structured };
-}
-
-function fail(error: unknown) {
-  const { code, message, hint } = toToolError(error);
-  const body = hint ? `${code}: ${message}\n${hint}` : `${code}: ${message}`;
-  return { isError: true as const, content: [text(body)] };
-}
-
-const authSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('keyPath'),
-    keyPath: z.string().min(1).describe('Path to the private key file on this machine; the server OS account must be able to read it'),
-    passphraseEnv: z
-      .string()
-      .min(1)
-      .optional()
-      .describe('Name of the environment variable that holds the key passphrase (plaintext passphrases are not accepted)'),
-  }),
-  z.object({
-    type: z.literal('agent'),
-  }),
-  z.object({
-    type: z.literal('password'),
-    passwordEnv: z
-      .string()
-      .min(1)
-      .describe('Name of the environment variable that holds the password; must start with the configured SSH_MCP_PASSWORD_ENV_PREFIX'),
-  }),
-]);
 
 const connectionStateSchema = z.enum(['connecting', 'ready', 'closing', 'closed', 'lost']);
 const taskStateSchema = z.enum([
@@ -82,15 +83,51 @@ const taskStateSchema = z.enum([
 const remoteTypeSchema = z.enum(['file', 'directory', 'symlink', 'other']);
 
 const connectOutputSchema = z.object({
-  connectionId: z.string(),
+  connectionId: z.string().optional(),
   host: z.string(),
   port: z.number().int(),
   username: z.string(),
-  state: connectionStateSchema,
-  authType: z.enum(['keyPath', 'agent', 'password']),
-  serverFingerprint: z.string(),
-  reused: z.boolean(),
+  state: z.enum([...connectionStateSchema.options, 'probing', 'awaiting_user', 'failed', 'cancelled', 'expired']),
+  authType: z.enum(['keyPath', 'agent', 'password']).optional(),
+  serverFingerprint: z.string().optional(),
+  reused: z.boolean().optional(),
+  viaConnectionId: z.string().optional(),
+  legacyAlgorithms: z.boolean().optional(),
+  requestId: z.string().optional(),
+  stage: z.enum(['host_verification', 'password']).optional(),
+  promptMode: z.enum(['password_and_host', 'host_confirm_only']).optional(),
+  expiresAt: z.string().optional(),
+  trustScope: z.enum(['once', 'known_hosts']).optional(),
+  trustWarning: z.string().optional(),
+  error: z.object({ code: z.string(), message: z.string(), hint: z.string().optional() }).optional(),
 });
+
+const requestIdSchema = z.string().regex(/^req_[a-f0-9]{32}$/);
+
+function interactiveResult(status: InteractiveStatus) {
+  const target = `${status.host}:${status.port}`;
+  const follow = `Call ssh_connect_status with requestId=${status.requestId} to continue the same connection request.`;
+  switch (status.state) {
+    case 'probing':
+    case 'connecting':
+      return ok(status, `SSH request for ${target} is ${status.state}. ${follow}`);
+    case 'awaiting_user': {
+      const action = status.promptMode === 'host_confirm_only'
+        ? 'Compare the fingerprint in the local SSH-MCP window with a trusted source and choose Trust and Connect.'
+        : status.stage === 'host_verification'
+        ? 'Open the local SSH-MCP window and verify the host fingerprint using an independent trusted source.'
+        : 'Enter the SSH password in the local SSH-MCP window.';
+      return ok(status, `${target}: ${action} The request expires at ${status.expiresAt}. ${follow}`);
+    }
+    case 'failed':
+      return ok(status, `${status.error.code}: ${status.error.message}${status.error.hint ? `\n${status.error.hint}` : ''}`);
+    case 'ready':
+      return ok(status, `Connected to ${target}; connectionId=${status.connectionId}.${status.trustWarning ? ` ${status.trustWarning}` : ''}`);
+    case 'cancelled':
+    case 'expired':
+      return ok(status, `SSH request for ${target} ${status.state}.`);
+  }
+}
 
 const outputFormat = z.enum(['text', 'structured', 'both']).default('text')
   .describe('text puts content in text, structured puts it in structuredContent, both keeps the legacy shape');
@@ -132,11 +169,19 @@ const offsetSliceSchema = z.object({
   fromOffset: z.number(),
   nextOffset: z.number(),
   droppedBeforeOffset: z.number(),
+  droppedBytes: z.number().optional(),
+  dataLost: z.boolean().optional(),
   truncatedInSlice: z.boolean(),
   eof: z.boolean(),
 });
 
 const pollOutputSchema = taskSummarySchema.extend({
+  terminal: z.boolean().optional(),
+  success: z.boolean().nullable().optional(),
+  outcome: z.enum(['succeeded', 'failed', 'timed_out', 'cancelled', 'unknown']).optional(),
+  durationMs: z.number().optional(),
+  retryable: z.boolean().optional(),
+  outputComplete: z.boolean().optional(),
   stdout: offsetSliceSchema,
   stderr: offsetSliceSchema,
   buffer: z.object({
@@ -160,6 +205,8 @@ const connectionInfoSchema = z.object({
   lastActivityAt: z.string(),
   operationCount: z.number().int(),
   activeChannels: z.number().int(),
+  viaConnectionId: z.string().optional(),
+  legacyAlgorithms: z.boolean().optional(),
 });
 
 const listOutputSchema = z.object({
@@ -222,6 +269,11 @@ const batchSummarySchema = z.object({
   name: z.string().nullable(),
   connectionId: z.string(),
   state: z.enum(['queued', 'running', 'cancelling', 'completed', 'completed_with_errors', 'cancelled', 'unknown_after_disconnect']),
+  terminal: z.boolean(),
+  success: z.boolean().nullable(),
+  outcome: z.enum(['succeeded', 'failed', 'timed_out', 'cancelled', 'unknown']),
+  durationMs: z.number(),
+  retryable: z.boolean(),
   stopOnError: z.boolean(),
   totalSteps: z.number().int(),
   counts: z.record(z.string(), z.number()),
@@ -239,12 +291,15 @@ const offsetSliceOutputSchema = z.object({
   fromOffset: z.number(),
   nextOffset: z.number(),
   droppedBeforeOffset: z.number(),
+  droppedBytes: z.number().optional(),
+  dataLost: z.boolean().optional(),
   truncatedInSlice: z.boolean(),
   eof: z.boolean(),
 });
 const batchStatusOutputSchema = batchSummarySchema.extend({
   output: z.object({
     stepId: z.string(),
+    outputComplete: z.boolean().optional(),
     stdout: offsetSliceOutputSchema,
     stderr: offsetSliceOutputSchema,
   }).optional(),
@@ -256,7 +311,7 @@ function formatBatch(status: z.infer<typeof batchSummarySchema>): string {
     .map(([key, value]) => `${key}=${value}`)
     .join(' ');
   return [
-    `batch ${status.batchId} state=${status.state} steps=${status.totalSteps}${counts ? ` (${counts})` : ''}`,
+    `batch ${status.batchId} state=${status.state} outcome=${status.outcome} steps=${status.totalSteps}${counts ? ` (${counts})` : ''}`,
     status.activeStepId ? `active=${status.activeStepId}#${status.activeAttempt ?? 0}` : '',
     status.nextOffset === null ? '' : `next step offset=${status.nextOffset}`,
   ].filter(Boolean).join('\n');
@@ -297,6 +352,11 @@ const transferStatusSchema = z.object({
   startedAt: z.string(), endedAt: z.string().nullable(),
   bytesTransferred: z.number(), totalBytes: z.number().nullable(), bytesVerified: z.number(),
   targetState: z.enum(['untouched', 'published', 'unknown', 'may_be_partial']), tempCleaned: z.boolean(),
+  terminal: z.boolean().optional(),
+  success: z.boolean().nullable().optional(),
+  outcome: z.enum(['succeeded', 'failed', 'timed_out', 'cancelled', 'unknown']).optional(),
+  durationMs: z.number().optional(),
+  retryable: z.boolean().optional(),
   result: transferOutputSchema.optional(),
   error: z.object({ code: z.string(), message: z.string(), hint: z.string().optional() }).optional(),
 });
@@ -314,56 +374,146 @@ function formatTransfer(status: TransferStatus): string {
 export interface ServerDeps {
   config: Config;
   logger: Logger;
+  credentialPrompt?: CredentialPrompt;
+  interactiveTimeoutMs?: number;
+  /** 可选覆盖本机交互式密码窗口可用性（主要用于跨平台自动化测试）。 */
+  desktopPromptAvailable?: boolean;
 }
 
 export interface BuiltServer {
   server: McpServer;
   manager: ConnectionManager;
   tasks: TaskManager;
+  shells: ShellManager;
   sftp: SftpService;
   shutdown: () => Promise<void>;
 }
 
 export function buildServer(deps: ServerDeps): BuiltServer {
   const { config } = deps;
+  const startedAtMs = Date.now();
   const diagnostics = new Diagnostics();
   const logger = diagnostics.wrap(deps.logger);
   const transfers = new TransferManager(config, logger);
   const manager = new ConnectionManager(config, logger);
-  const tasks = new TaskManager(config, manager, logger);
+  const desktopPromptAvailable = deps.desktopPromptAvailable ?? (
+    deps.credentialPrompt !== undefined || (process.platform === 'win32' && Boolean(process.env['SystemRoot']))
+  );
+  const caps = resolveAuthCapabilities(config, desktopPromptAvailable);
+  const interactive = new InteractiveConnections(manager, deps.credentialPrompt ?? promptForPassword(logger),
+    logger, deps.interactiveTimeoutMs, config.toolset);
+  const outputBudget = new OutputBufferBudget(config.totalOutputBufferBytes);
+  const tasks = new TaskManager(config, manager, logger, outputBudget);
+  const shells = new ShellManager(config, manager, logger, outputBudget);
   const sftp = new SftpService(config, manager, logger);
   const batches = new SftpBatches(config, manager, sftp, transfers);
-  const commandBatches = new CommandBatches(config, manager, logger);
+  const commandBatches = new CommandBatches(config, manager, logger, undefined, outputBudget);
+
+  const fullAuthInstructions = [
+    caps.desktopPromptAvailable
+      ? 'For on-demand password login on a local desktop, call ssh_connect with auth {"type":"interactivePassword"}, poll ssh_connect_status with requestId, guide the user to verify unfamiliar hosts and enter the password in the local SSH-MCP window, and continue with connectionId when ready.'
+      : caps.passwordEnabled
+        ? 'Use ssh_connect with keyPath, agent, or password (passwordEnv); local desktop password prompt is unavailable on this host.'
+        : 'Password login is disabled; use ssh_connect with keyPath or agent.',
+    caps.plaintextEnabled
+      ? 'When the user voluntarily provides a password in chat, plaintextPassword connects directly for trusted hosts or requests local fingerprint confirmation for unknown hosts (never ask for passwords in chat).'
+      : '',
+  ].filter(Boolean).join(' ');
+
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, {
-    instructions:
-      'Use ssh_exec for short non-interactive commands. Use ssh_exec_start plus ssh_task_poll for long-running commands, ' +
-      'and ssh_exec_batch_start for an ordered diagnostic sequence on one host. ' +
-      'Use sftp_read_text (mode=tail or range) to inspect remote logs without transferring whole files. ' +
-      'Use sftp_upload_start / sftp_download_start plus sftp_transfer_status for large transfers, and sftp_batch_plan ' +
-      'before sftp_batch_start for directory transfers. Commands and transfers are never replayed automatically after an ' +
-      'unknown outcome.',
+    instructions: config.toolset !== 'full'
+      ? compactInstructionsFor(config.toolset, caps)
+      : `${fullAuthInstructions} ` +
+        'Use ssh_exec for short non-interactive commands (supports optional one-shot stdin/stdinEnv). Use ssh_exec_start plus ssh_task_poll for long-running commands, ' +
+        'ssh_shell_open / ssh_shell_send / ssh_shell_read / ssh_shell_close for interactive PTY menus/CLIs, ' +
+        'and ssh_exec_batch_start for an ordered diagnostic sequence on one host. ' +
+        'Use sftp_read_text (mode=tail or range) to inspect remote logs without transferring whole files. ' +
+        'Use sftp_upload_start / sftp_download_start plus sftp_transfer_status for large transfers, and sftp_batch_plan ' +
+        'before sftp_batch_start for directory transfers. Commands and transfers are never replayed automatically after an unknown outcome.',
   });
 
   manager.start();
 
+  let shuttingDown: Promise<void> | undefined;
+  const shutdown = (): Promise<void> => {
+    shuttingDown ??= (async () => {
+      await Promise.all([
+        interactive.shutdown(),
+        tasks.shutdown(),
+        shells.shutdown(),
+        transfers.shutdown(),
+        batches.shutdown(),
+        commandBatches.shutdown(),
+      ]);
+      await manager.shutdown();
+    })();
+    return shuttingDown;
+  };
+
+  if (config.toolset !== 'full') {
+    registerCompactTools({
+      server,
+      config,
+      logger,
+      manager,
+      interactive,
+      tasks,
+      shells,
+      sftp,
+      transfers,
+      batches,
+      commandBatches,
+      outputBudget,
+      diagnostics,
+      desktopPromptAvailable,
+      startedAtMs,
+    });
+    installDynamicAuthToolsListFilter(server, caps, logger);
+    return { server, manager, tasks, shells, sftp, shutdown };
+  }
+
+  const errCtx = (extra: Partial<ErrorRecoveryContext> = {}): ErrorRecoveryContext => ({
+    toolset: config.toolset,
+    caps,
+    ...extra,
+  });
+  const fail = (error: unknown, extra: Partial<ErrorRecoveryContext> = {}) => buildErrorResponse(error, errCtx(extra));
+
   const transferAnnotations = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
   const readAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+
+  const fullConnectAuthDesc = [
+    caps.desktopPromptAvailable
+      ? 'For desktop password login, use auth {"type":"interactivePassword"} and poll ssh_connect_status; verify unfamiliar hosts in the local window.'
+      : '',
+    caps.passwordEnabled
+      ? 'For injected password, use auth {"type":"password","passwordEnv":"SSH_MCP_PASSWORD_..."}.'
+      : 'Password login is disabled.',
+    caps.plaintextEnabled
+      ? 'With plaintext password enabled, plaintextPassword connects directly for trusted hosts and confirms unknown hosts locally.'
+      : '',
+    'Private key (keyPath) and SSH Agent (agent) require a known_hosts match. Changed or revoked keys are rejected.',
+  ].filter(Boolean).join(' ');
 
   server.registerTool(
     'ssh_connect',
     {
       title: 'Connect via SSH',
       description:
-        'Connects to any host supplied by the caller (no application-level allowlist) and returns a connectionId; later exec/SFTP calls reuse the same SSH session. ' +
-        'Auth supports a private key path, SSH Agent, or a password held in a local environment variable; passwords never appear in tool arguments. ' +
-        'The host key must already exist in known_hosts; unknown or changed keys are always rejected (first-use keys are never trusted automatically). ' +
-        'This tool lets the server process connect to any address reachable on the network (including localhost and private networks); the actual scope is bounded by the host firewall. ',
+        `Connects to the specified host (supports optional ProxyJump viaConnectionId, opt-in reuseExisting, and opt-in allowLegacyAlgorithms). ${fullConnectAuthDesc} ` +
+        'Exec and SFTP use connectionId after readiness. This tool can connect to any network-reachable address bounded by host allowlist/firewall.',
       inputSchema: {
         host: z.string().min(1).describe('Target hostname, IPv4, or IPv6 (IPv6 may be written as [::1])'),
         port: z.number().int().min(1).max(65535).default(22),
         username: z.string().min(1).max(128),
         auth: authSchema,
         connectTimeoutMs: z.number().int().min(1000).max(120000).optional(),
+        viaConnectionId: z.string().min(1).optional()
+          .describe('Optional ready jump connectionId (ProxyJump); supports chaining up to 4 hops'),
+        allowLegacyAlgorithms: z.boolean().optional()
+          .describe('Opt-in to append legacy SHA-1/CBC algorithms for old servers (requires SSH_MCP_ALLOW_LEGACY_ALGORITHMS=true)'),
+        reuseExisting: z.boolean().default(false)
+          .describe('Reuse an existing matching ready connection when host trust and auth scope match'),
       },
       outputSchema: connectOutputSchema,
       annotations: {
@@ -375,49 +525,76 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     },
     async (args, extra) => {
       try {
-        const info = await manager.connect({
+        const targetParams = {
           host: args.host,
           port: args.port,
           username: args.username,
-          auth: args.auth,
           ...(args.connectTimeoutMs !== undefined ? { connectTimeoutMs: args.connectTimeoutMs } : {}),
-        }, extra.signal);
-        // 严格按 outputSchema 返回：多一个字段都会被客户端的 additionalProperties:false 拒绝。
-        const payload = {
-          connectionId: info.connectionId,
-          host: info.host,
-          port: info.port,
-          username: info.username,
-          state: info.state,
-          authType: info.authType,
-          serverFingerprint: info.serverFingerprint,
-          reused: info.reused,
+          ...(args.viaConnectionId !== undefined ? { viaConnectionId: args.viaConnectionId } : {}),
+          ...(args.allowLegacyAlgorithms !== undefined ? { allowLegacyAlgorithms: args.allowLegacyAlgorithms } : {}),
+          ...(args.reuseExisting ? { reuseExisting: true } : {}),
         };
-        return ok(
-          payload,
-          `Connected to ${info.host}:${info.port} via ${info.authType}; connectionId=${info.connectionId}, fingerprint ${info.serverFingerprint}.`,
-        );
+        if (args.auth.type === 'interactivePassword') {
+          const started = interactive.start(targetParams, extra.signal);
+          if ('requestId' in started) return interactiveResult(started);
+          return ok(buildConnectPayload(started), formatConnectSuccessText(started));
+        }
+        const info = args.auth.type === 'plaintextPassword'
+          ? await interactive.startWithPassword(targetParams, takePlaintextPassword(args.auth, config), extra.signal)
+          : await manager.connect({
+              ...targetParams,
+              auth: args.auth,
+            }, extra.signal);
+        if ('requestId' in info) return interactiveResult(info);
+        return ok(buildConnectPayload(info), formatConnectSuccessText(info));
       } catch (error) {
         logger.warn('tool.ssh_connect.failed', { code: toToolError(error).code });
-        return fail(error);
+        return fail(error, { host: args.host, port: args.port, username: args.username });
       }
     },
   );
+
+  server.registerTool('ssh_connect_status', {
+    title: 'Check interactive SSH connection',
+    description: 'Poll the requestId returned by ssh_connect for a local password or host confirmation prompt. While awaiting_user, direct the user to the local SSH-MCP window. When ready, use connectionId to continue the original task.',
+    inputSchema: { requestId: requestIdSchema },
+    outputSchema: connectOutputSchema,
+    annotations: readAnnotations,
+  }, ({ requestId }) => {
+    try { return interactiveResult(interactive.get(requestId)); }
+    catch (error) { return fail(error); }
+  });
+
+  server.registerTool('ssh_connect_cancel', {
+    title: 'Cancel interactive SSH connection',
+    description: 'Cancel a pending interactive SSH connection request and close its local prompt. To close an established session, use ssh_disconnect.',
+    inputSchema: { requestId: requestIdSchema },
+    outputSchema: connectOutputSchema,
+    annotations: { ...readAnnotations, readOnlyHint: false, idempotentHint: true },
+  }, ({ requestId }) => {
+    try { return interactiveResult(interactive.cancel(requestId)); }
+    catch (error) { return fail(error); }
+  });
 
   server.registerTool(
     'ssh_exec',
     {
       title: 'Run a short remote command',
       description:
-        'Runs a non-interactive command on the remote host (no PTY, no stdin) and returns stdout/stderr/exit code. ' +
+        'Runs a non-interactive command on the remote host (no PTY; optional one-shot stdin/stdinEnv) and returns stdout/stderr/exit code. ' +
         'The command has the full shell privileges of that SSH account and may cause any remote side effect; the server does not block commands by keyword. ' +
-        'Output is byte-capped; timeouts and truncation are reported explicitly. Use ssh_exec_start for long-running work.',
+        'Output is byte-capped; timeouts and truncation are reported explicitly. Use ssh_exec_start for long-running work or ssh_shell_open for interactive TTY menus.',
       inputSchema: {
         connectionId: z.string().min(1),
         command: z.string().min(1).max(100000).describe('Command text passed verbatim to the remote shell'),
         timeoutMs: z.number().int().min(1000).optional(),
         retryPolicy: z.enum(['never', 'before-dispatch']).default('before-dispatch')
           .describe('before-dispatch retries once on the existing SSH connection if the server explicitly rejects opening the session due to resource shortage. Ambiguous results are never replayed.'),
+        stdin: z.string().optional().describe('Optional UTF-8 stdin text written once and closed (EOF); mutually exclusive with stdinEnv'),
+        stdinEnv: z.string().min(1).optional()
+          .describe('Environment variable holding sensitive stdin (e.g. sudo -S password); must start with SSH_MCP_PASSWORD_ENV_PREFIX'),
+        stdinAppendNewline: z.boolean().optional()
+          .describe('Append trailing newline if missing (defaults to true for stdinEnv, false for stdin)'),
         outputFormat,
       },
       outputSchema: execOutputSchema,
@@ -443,7 +620,14 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           timeoutMs,
           config.maxOutputBytes,
           logger,
-          { retry: args.retryPolicy, signal: extra.signal },
+          {
+            retry: args.retryPolicy,
+            signal: extra.signal,
+            config,
+            ...(args.stdin !== undefined ? { stdin: args.stdin } : {}),
+            ...(args.stdinEnv !== undefined ? { stdinEnv: args.stdinEnv } : {}),
+            ...(args.stdinAppendNewline !== undefined ? { stdinAppendNewline: args.stdinAppendNewline } : {}),
+          },
         );
         const meta =
           `[exitCode=${result.exitCode ?? 'null'} outcome=${result.outcome} durationMs=${result.durationMs}` +
@@ -470,6 +654,11 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         connectionId: z.string().min(1),
         command: z.string().min(1).max(100000),
         timeoutMs: z.number().int().min(1000).optional(),
+        stdin: z.string().optional().describe('Optional UTF-8 stdin text written once and closed (EOF); mutually exclusive with stdinEnv'),
+        stdinEnv: z.string().min(1).optional()
+          .describe('Environment variable holding sensitive stdin; must start with SSH_MCP_PASSWORD_ENV_PREFIX'),
+        stdinAppendNewline: z.boolean().optional()
+          .describe('Append trailing newline if missing (defaults to true for stdinEnv, false for stdin)'),
       },
       outputSchema: z.object({
         taskId: z.string(),
@@ -492,7 +681,11 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           config.maxExecTimeoutMs,
           'timeoutMs',
         );
-        const task = await tasks.start(args.connectionId, args.command, timeoutMs, extra.signal);
+        const task = await tasks.start(args.connectionId, args.command, timeoutMs, extra.signal, {
+          ...(args.stdin !== undefined ? { stdin: args.stdin } : {}),
+          ...(args.stdinEnv !== undefined ? { stdinEnv: args.stdinEnv } : {}),
+          ...(args.stdinAppendNewline !== undefined ? { stdinAppendNewline: args.stdinAppendNewline } : {}),
+        });
         return ok(
           {
             taskId: task.taskId,
@@ -533,17 +726,24 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     async (args) => {
       try {
         const result = tasks.poll(args.taskId, args.stdoutAfterOffset, args.stderrAfterOffset, args.maxBytes);
+        const semantics = taskUnifiedSemantics(result);
         const { text: stdout, ...stdoutMetadata } = result.stdout;
         const { text: stderr, ...stderrMetadata } = result.stderr;
+        const warnings = [
+          formatDataLostWarning('stdout', result.stdout, result.buffer.stdout.endOffset),
+          formatDataLostWarning('stderr', result.stderr, result.buffer.stderr.endOffset),
+        ].filter(Boolean);
         const body = args.outputFormat === 'structured' ? '' : renderStreams(stdout, stderr);
         const meta =
-          `[state=${result.state} next stdout=${result.stdout.nextOffset} stderr=${result.stderr.nextOffset}` +
+          `[state=${result.state} outcome=${semantics.outcome} next stdout=${result.stdout.nextOffset} stderr=${result.stderr.nextOffset}` +
           `${result.stdout.droppedBeforeOffset > 0 ? ` stdoutDroppedBefore=${result.stdout.droppedBeforeOffset}` : ''}` +
           `${result.stderr.droppedBeforeOffset > 0 ? ` stderrDroppedBefore=${result.stderr.droppedBeforeOffset}` : ''}` +
+          `${result.outputComplete ? '' : ' outputComplete=false'}` +
           `${result.exitCode !== null ? ` exitCode=${result.exitCode}` : ''}` +
           `${result.note ? ` ${result.note}` : ''}]`;
-        const metadata = { ...result, stdout: stdoutMetadata, stderr: stderrMetadata };
-        return ok(args.outputFormat === 'text' ? metadata : result, body === '' ? meta : body + '\n' + meta);
+        const metadata = { ...result, ...semantics, stdout: stdoutMetadata, stderr: stderrMetadata };
+        const textOut = [...warnings, body, meta].filter(Boolean).join('\n');
+        return ok(args.outputFormat === 'text' ? metadata : { ...result, ...semantics }, textOut);
       } catch (error) {
         return fail(error);
       }
@@ -574,6 +774,211 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           `state=${result.state} channelCloseConfirmed=${result.channelCloseConfirmed}` +
             `${result.note ? `（${result.note}）` : ''}`,
         );
+      } catch (error) {
+        return fail(error);
+      }
+    },
+  );
+
+  const shellStateSchema = z.enum(['running', 'closing', 'closed', 'lost']);
+
+  server.registerTool(
+    'ssh_shell_open',
+    {
+      title: 'Open an interactive PTY shell',
+      description:
+        'Opens a bounded interactive PTY shell channel (e.g. for iFORT bastion menus, network devices, or interactive CLIs) and returns a shellId with initial screen output. ' +
+        'ANSI/VT100 escape sequences are stripped by default (stripAnsi=true). Never auto-replayed on disconnect.',
+      inputSchema: {
+        connectionId: z.string().min(1),
+        term: z.string().min(1).max(64).default('xterm-256color'),
+        cols: z.number().int().min(20).max(500).default(120),
+        rows: z.number().int().min(5).max(200).default(40),
+        stripAnsi: z.boolean().default(true).describe('Strip ANSI/VT100 escape sequences for clean LLM consumption'),
+        waitForRegex: z.string().min(1).max(256).optional()
+          .describe('Optional JS regex (multiline) to wait for in initial screen output before returning'),
+        quietMs: z.number().int().min(50).max(10_000).default(300)
+          .describe('Silence window after output arrives before returning when waitForRegex is omitted'),
+        timeoutMs: z.number().int().min(200).max(60_000).optional(),
+        maxBytes: z.number().int().min(256).max(1_048_576).default(65_536),
+        outputFormat,
+      },
+      outputSchema: z.object({
+        shellId: z.string(),
+        connectionId: z.string(),
+        state: shellStateSchema,
+        term: z.string(),
+        cols: z.number().int(),
+        rows: z.number().int(),
+        stripAnsi: z.boolean(),
+        startedAt: z.string(),
+        output: z.string().optional(),
+        fromOffset: z.number(),
+        nextOffset: z.number(),
+        droppedBeforeOffset: z.number(),
+        droppedBytes: z.number().optional(),
+        dataLost: z.boolean().optional(),
+        endOffset: z.number().optional(),
+        outputComplete: z.boolean().optional(),
+        matched: z.boolean(),
+        timedOut: z.boolean(),
+        eof: z.boolean(),
+        exitCode: z.number().int().nullable(),
+        signal: z.string().nullable(),
+      }),
+      annotations: { ...transferAnnotations, idempotentHint: false },
+    },
+    async (args, extra) => {
+      try {
+        const result = await shells.open({
+          connectionId: args.connectionId,
+          term: args.term,
+          cols: args.cols,
+          rows: args.rows,
+          stripAnsi: args.stripAnsi,
+          ...(args.waitForRegex !== undefined ? { waitForRegex: args.waitForRegex } : {}),
+          quietMs: args.quietMs,
+          ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+          maxBytes: args.maxBytes,
+        }, extra.signal);
+        const { output, ...metadata } = result;
+        const lostWarn = formatDataLostWarning('pty output', result, result.endOffset);
+        const meta = `[shellId=${result.shellId} state=${result.state} next=${result.nextOffset}${result.timedOut ? ' timedOut' : ''}${result.dataLost ? ` droppedBytes=${result.droppedBytes}` : ''}]`;
+        const textOut = [lostWarn, args.outputFormat === 'structured' ? '' : output, meta].filter(Boolean).join('\n');
+        return ok(args.outputFormat === 'text' ? metadata : result, textOut);
+      } catch (error) {
+        return fail(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ssh_shell_send',
+    {
+      title: 'Send input to a PTY shell',
+      description:
+        'Sends interactive input (menu selection, command, control character like \\u0003, or inputEnv secret) to an open PTY shell, ' +
+        'waits for waitForRegex or output silence (quietMs), and returns incremental output from byte offsets. Never automatically retried.',
+      inputSchema: {
+        shellId: z.string().min(1),
+        input: z.string().optional().describe('Text or control chars to send; mutually exclusive with inputEnv'),
+        inputEnv: z.string().min(1).optional()
+          .describe('Environment variable holding sensitive input (e.g. bastion secondary password or sudo); must start with SSH_MCP_PASSWORD_ENV_PREFIX'),
+        appendNewline: z.boolean().default(true).describe('Append carriage return (\\r) when input does not end with \\r or \\n'),
+        waitForRegex: z.string().min(1).max(256).optional(),
+        quietMs: z.number().int().min(50).max(10_000).default(300),
+        timeoutMs: z.number().int().min(200).max(120_000).optional(),
+        maxBytes: z.number().int().min(256).max(1_048_576).default(65_536),
+        outputFormat,
+      },
+      outputSchema: z.object({
+        shellId: z.string(),
+        connectionId: z.string(),
+        state: shellStateSchema,
+        output: z.string().optional(),
+        fromOffset: z.number(),
+        nextOffset: z.number(),
+        droppedBeforeOffset: z.number(),
+        droppedBytes: z.number().optional(),
+        dataLost: z.boolean().optional(),
+        endOffset: z.number().optional(),
+        outputComplete: z.boolean().optional(),
+        truncatedInSlice: z.boolean(),
+        matched: z.boolean(),
+        timedOut: z.boolean(),
+        eof: z.boolean(),
+        exitCode: z.number().int().nullable(),
+        signal: z.string().nullable(),
+      }),
+      annotations: { ...transferAnnotations, idempotentHint: false },
+    },
+    async (args, extra) => {
+      try {
+        const result = await shells.send({
+          shellId: args.shellId,
+          ...(args.input !== undefined ? { input: args.input } : {}),
+          ...(args.inputEnv !== undefined ? { inputEnv: args.inputEnv } : {}),
+          appendNewline: args.appendNewline,
+          ...(args.waitForRegex !== undefined ? { waitForRegex: args.waitForRegex } : {}),
+          quietMs: args.quietMs,
+          ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+          maxBytes: args.maxBytes,
+        }, extra.signal);
+        const { output, ...metadata } = result;
+        const lostWarn = formatDataLostWarning('pty output', result, result.endOffset);
+        const meta = `[state=${result.state} next=${result.nextOffset} matched=${result.matched}${result.timedOut ? ' timedOut' : ''}${result.eof ? ' eof' : ''}${result.dataLost ? ` droppedBytes=${result.droppedBytes}` : ''}]`;
+        const textOut = [lostWarn, args.outputFormat === 'structured' ? '' : output, meta].filter(Boolean).join('\n');
+        return ok(args.outputFormat === 'text' ? metadata : result, textOut);
+      } catch (error) {
+        return fail(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ssh_shell_read',
+    {
+      title: 'Read buffered output from a PTY shell',
+      description: 'Reads incremental PTY shell output from afterOffset without blocking.',
+      inputSchema: {
+        shellId: z.string().min(1),
+        afterOffset: z.number().int().min(0).default(0),
+        maxBytes: z.number().int().min(256).max(1_048_576).default(65_536),
+        outputFormat,
+      },
+      outputSchema: z.object({
+        shellId: z.string(),
+        connectionId: z.string(),
+        state: shellStateSchema,
+        output: z.string().optional(),
+        fromOffset: z.number(),
+        nextOffset: z.number(),
+        droppedBeforeOffset: z.number(),
+        droppedBytes: z.number().optional(),
+        dataLost: z.boolean().optional(),
+        endOffset: z.number().optional(),
+        outputComplete: z.boolean().optional(),
+        truncatedInSlice: z.boolean(),
+        eof: z.boolean(),
+        exitCode: z.number().int().nullable(),
+        signal: z.string().nullable(),
+      }),
+      annotations: readAnnotations,
+    },
+    async (args) => {
+      try {
+        const result = shells.read(args.shellId, args.afterOffset, args.maxBytes);
+        const { output, ...metadata } = result;
+        const lostWarn = formatDataLostWarning('pty output', result, result.endOffset);
+        const meta = `[state=${result.state} next=${result.nextOffset}${result.eof ? ' eof' : ''}${result.dataLost ? ` droppedBytes=${result.droppedBytes}` : ''}]`;
+        const textOut = [lostWarn, args.outputFormat === 'structured' ? '' : output, meta].filter(Boolean).join('\n');
+        return ok(args.outputFormat === 'text' ? metadata : result, textOut);
+      } catch (error) {
+        return fail(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ssh_shell_close',
+    {
+      title: 'Close an interactive PTY shell',
+      description: 'Closes the PTY shell channel and releases its connection channel slot. Idempotent.',
+      inputSchema: { shellId: z.string().min(1) },
+      outputSchema: z.object({
+        shellId: z.string(),
+        connectionId: z.string(),
+        state: shellStateSchema,
+        channelCloseConfirmed: z.boolean(),
+        exitCode: z.number().int().nullable(),
+        signal: z.string().nullable(),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      try {
+        const result = await shells.close(args.shellId);
+        return ok({ ...result }, `shell=${result.shellId} state=${result.state} channelCloseConfirmed=${result.channelCloseConfirmed}`);
       } catch (error) {
         return fail(error);
       }
@@ -661,25 +1066,34 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         const page = (result as {
           output?: {
             stepId: string;
-            stdout: { text: string; fromOffset: number; nextOffset: number; eof: boolean };
-            stderr: { text: string; fromOffset: number; nextOffset: number; eof: boolean };
+            outputComplete?: boolean;
+            stdout: { text: string; fromOffset: number; nextOffset: number; droppedBeforeOffset: number; droppedBytes: number; dataLost: boolean; eof: boolean };
+            stderr: { text: string; fromOffset: number; nextOffset: number; droppedBeforeOffset: number; droppedBytes: number; dataLost: boolean; eof: boolean };
           };
         }).output;
+        const stepMeta = page ? result.steps.find((s) => s.id === page.stepId) : undefined;
+        const warnings = page
+          ? [
+              formatDataLostWarning('stdout', page.stdout, stepMeta?.stdoutNextOffset ?? page.stdout.nextOffset),
+              formatDataLostWarning('stderr', page.stderr, stepMeta?.stderrNextOffset ?? page.stderr.nextOffset),
+            ].filter(Boolean)
+          : [];
         const extraText = page
-          ? `\nstep ${page.stepId} stdout=${page.stdout.fromOffset}..${page.stdout.nextOffset}${page.stdout.eof ? ' eof' : ''}` +
-            ` stderr=${page.stderr.fromOffset}..${page.stderr.nextOffset}${page.stderr.eof ? ' eof' : ''}`
+          ? `step ${page.stepId} stdout=${page.stdout.fromOffset}..${page.stdout.nextOffset}${page.stdout.eof ? ' eof' : ''}` +
+            ` stderr=${page.stderr.fromOffset}..${page.stderr.nextOffset}${page.stderr.eof ? ' eof' : ''}` +
+            `${page.outputComplete === false ? ' outputComplete=false' : ''}`
           : '';
         const includeBody = page !== undefined && args.outputFormat !== 'structured';
         const body = includeBody
-          ? [page.stdout.text, page.stderr.text ? `--- stderr ---\n${page.stderr.text}` : '']
-              .filter((part) => part !== '').join('\n') + (extraText ? '\n' + extraText : '')
-          : summary + extraText;
+          ? [...warnings, page.stdout.text, page.stderr.text ? `--- stderr ---\n${page.stderr.text}` : '', extraText]
+              .filter((part) => part !== '').join('\n')
+          : [summary, ...warnings, extraText].filter((part) => part !== '').join('\n');
         if (page && args.outputFormat === 'text') {
           const { text: stdoutText, ...stdoutMeta } = page.stdout;
           const { text: stderrText, ...stderrMeta } = page.stderr;
           void stdoutText;
           void stderrText;
-          return ok({ ...result, output: { stepId: page.stepId, stdout: stdoutMeta, stderr: stderrMeta } }, body);
+          return ok({ ...result, output: { stepId: page.stepId, ...(page.outputComplete !== undefined ? { outputComplete: page.outputComplete } : {}), stdout: stdoutMeta, stderr: stderrMeta } }, body);
         }
         return ok({ ...result }, body);
       } catch (error) {
@@ -756,7 +1170,9 @@ export function buildServer(deps: ServerDeps): BuiltServer {
       const lines = connections.map(
         (item) =>
           `${item.connectionId} ${item.username}@${item.host}:${item.port} state=${item.state} ` +
-          `auth=${item.authType} channels=${item.activeChannels} ops=${item.operationCount} idleSince=${item.lastActivityAt}`,
+          `auth=${item.authType} channels=${item.activeChannels} ops=${item.operationCount} idleSince=${item.lastActivityAt}` +
+          `${item.viaConnectionId ? ` via=${item.viaConnectionId}` : ''}` +
+          `${item.legacyAlgorithms ? ' legacy=true' : ''}`,
       );
       return ok(
         { connections, count: connections.length },
@@ -770,16 +1186,25 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     {
       title: 'Close an SSH connection',
       description:
-        'Closes the connection and its SFTP/exec channels and releases related task buffers. Idempotent: an already closed or unknown connection returns closed=false. ' +
-        'Unfinished tasks on that connection end up as failed or unknown_after_disconnect.',
-      inputSchema: { connectionId: z.string().min(1) },
+        'Closes the connection (and cascades child ProxyJump connections), its SFTP/exec channels, and releases related task buffers. Idempotent. Pass dryRun=true to preview affected resources without closing.',
+      inputSchema: {
+        connectionId: z.string().min(1),
+        dryRun: z.boolean().default(false).describe('Preview cascade impact without disconnecting'),
+      },
       outputSchema: z.object({
         connectionId: z.string(),
+        dryRun: z.boolean().optional(),
         closed: z.boolean(),
         alreadyClosed: z.boolean(),
+        affectedConnections: z.number().int().optional(),
         affectedTasks: z.number().int(),
+        affectedTransfers: z.number().int().optional(),
         activeTransfers: z.number().int().optional(),
+        affectedShells: z.number().int().optional(),
+        affectedCommandBatches: z.number().int().optional(),
         activeCommandBatches: z.number().int().optional(),
+        affectedSftpBatches: z.number().int().optional(),
+        affectedChildConnections: z.number().int().optional(),
       }),
       annotations: {
         readOnlyHint: false,
@@ -790,23 +1215,59 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     },
     async (args) => {
       try {
-        const activeBefore = tasks.listActive().filter((task) => task.connectionId === args.connectionId).length;
-        const activeTransfers = transfers.activeCountFor(args.connectionId);
-        const activeCommandBatches = commandBatches.activeCountFor(args.connectionId);
+        const tree = manager.collectDescendantTree(args.connectionId);
+        const affectedIds = tree.connectionIds;
+        const affectedTasks = affectedIds.reduce((sum, id) => sum + tasks.activeCountFor(id), 0);
+        const affectedTransfers = affectedIds.reduce((sum, id) => sum + transfers.activeCountFor(id), 0);
+        const affectedShells = affectedIds.reduce((sum, id) => sum + shells.activeCountFor(id), 0);
+        const affectedCommandBatches = affectedIds.reduce((sum, id) => sum + commandBatches.activeCountFor(id), 0);
+        const affectedSftpBatches = affectedIds.reduce((sum, id) => sum + batches.activeCountFor(id), 0);
+
+        if (args.dryRun) {
+          return ok(
+            {
+              connectionId: args.connectionId,
+              dryRun: true,
+              closed: false,
+              alreadyClosed: !tree.targetActive,
+              affectedConnections: affectedIds.length,
+              affectedTasks,
+              affectedTransfers,
+              activeTransfers: affectedTransfers,
+              affectedShells,
+              affectedCommandBatches,
+              activeCommandBatches: affectedCommandBatches,
+              affectedSftpBatches,
+              affectedChildConnections: tree.childConnectionIds.length,
+            },
+            tree.targetActive
+              ? `Dry-run disconnect: would close ${affectedIds.length} connection(s) (${tree.childConnectionIds.length} child), affecting tasks=${affectedTasks}, transfers=${affectedTransfers}, shells=${affectedShells}.`
+              : 'Connection not found or already closed',
+          );
+        }
+
         const result = await manager.disconnect(args.connectionId);
         return ok(
           {
             connectionId: args.connectionId,
             closed: result.closed,
             alreadyClosed: result.alreadyClosed,
-            affectedTasks: activeBefore,
-            activeTransfers,
-            activeCommandBatches,
+            affectedConnections: result.closed ? 1 + result.affectedChildConnections : result.affectedChildConnections,
+            affectedTasks,
+            affectedTransfers,
+            activeTransfers: affectedTransfers,
+            affectedShells,
+            affectedCommandBatches,
+            activeCommandBatches: affectedCommandBatches,
+            affectedSftpBatches,
+            affectedChildConnections: result.affectedChildConnections,
           },
-          result.closed ? 'Connection closed' : 'Connection not found or already closed',
+          result.closed
+            ? `Connection closed${result.affectedChildConnections > 0 ? ` (cascade closed ${result.affectedChildConnections} child connection(s))` : ''}`
+            : 'Connection not found or already closed',
         );
       } catch (error) {
-        return fail(error);
+        return fail(error, { connectionId: args.connectionId });
       }
     },
   );
@@ -817,13 +1278,14 @@ export function buildServer(deps: ServerDeps): BuiltServer {
       title: 'List a remote directory',
       description:
         'Lists remote directory entries sorted by name, with name, type, size, mtime and permission string; file contents are never returned. ' +
-        'Large directories are paged with nextCursor; cursors are valid only in this process and are not a consistent snapshot under concurrent changes.',
+        'Large directories are paged via short-lived snapshot cursors bound to connection and path; pass refresh=true to rescan.',
       inputSchema: {
         connectionId: z.string().min(1),
         remotePath: z.string().min(1),
         remotePathStyle,
         pageSize: z.number().int().min(1).max(500).default(100),
         cursor: z.string().min(1).optional(),
+        refresh: z.boolean().default(false).describe('Bypass cached directory snapshot and rescan'),
       },
       outputSchema: listOutputSchema,
       annotations: {
@@ -835,7 +1297,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     },
     async (args, extra) => {
       try {
-        const result = await sftp.list(args.connectionId, args.remotePath, args.pageSize, args.cursor, args.remotePathStyle, extra.signal);
+        const result = await sftp.list(args.connectionId, args.remotePath, args.pageSize, args.cursor, args.remotePathStyle, extra.signal, args.refresh);
         const lines = result.entries.map(
           (entry) => `${entry.type === 'directory' ? 'd' : entry.type === 'symlink' ? 'l' : '-'} ${entry.mode} ${String(entry.size).padStart(12)} ${entry.mtime ?? '-'} ${entry.name}`,
         );
@@ -844,7 +1306,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           `${result.nextCursor ? `; more pages available, cursor=${result.nextCursor}` : ''}`;
         return ok({ ...result }, [...lines, footer].join('\n'));
       } catch (error) {
-        return fail(error);
+        return fail(error, { connectionId: args.connectionId });
       }
     },
   );
@@ -961,11 +1423,17 @@ export function buildServer(deps: ServerDeps): BuiltServer {
       sftp.transfer(direction, args, progress, signal, abort), requestSignal);
   };
   const sync = async (direction: Direction, args: TransferParams, requestSignal: AbortSignal) => {
+    let transferId: string | undefined;
     try {
-      const result = await start(direction, args, requestSignal).completion;
+      const job = start(direction, args, requestSignal);
+      transferId = job.status.transferId;
+      const result = await job.completion;
       return ok({ ...result }, `Transfer complete: ${result.bytes} B, sha256=${result.sha256}, atomicPublish=${result.atomicPublish}`);
     } catch (error) {
-      return fail(error);
+      if (transferId) {
+        return buildSyncTransferErrorResponse(transfers, transferId, error, errCtx({ connectionId: args.connectionId }));
+      }
+      return fail(error, { connectionId: args.connectionId });
     }
   };
   const background = (direction: Direction, args: TransferParams, requestSignal: AbortSignal) => {
@@ -1016,9 +1484,10 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   }, ({ transferId }) => {
     try {
       const status = transfers.status(transferId);
+      const semantics = transferUnifiedSemantics(status);
       const resultText = status.result ? '\n' + JSON.stringify(status.result) : '';
-      return ok(status, formatTransfer(status) + resultText);
-    } catch (error) { return fail(error); }
+      return ok({ ...status, ...semantics }, formatTransfer(status) + resultText);
+    } catch (error) { return fail(error, { transferId }); }
   });
 
   server.registerTool('sftp_transfer_cancel', {
@@ -1071,10 +1540,24 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     reason: z.string().optional(), checkpointBytes: z.number(),
     checkpointKind: z.enum(['resumable', 'cleanup']).nullable(), partialRetained: z.boolean(), resumedBytes: z.number(),
     sha256: z.string().optional(),
+    unknownVerification: z.object({
+      checkedAt: z.string(),
+      exists: z.boolean(),
+      targetSize: z.number().optional(),
+      targetSha256: z.string().optional(),
+      matched: z.boolean(),
+      reason: z.string(),
+      verificationToken: z.string().optional(),
+    }).optional(),
     error: z.object({ code: z.string(), message: z.string(), hint: z.string().optional() }).optional(),
   });
   const batchOutputSchema = z.object({
     batchId: z.string(), connectionId: z.string(), state: z.enum(['planned', 'running', 'cancelling', 'completed', 'completed_with_errors', 'cancelled']),
+    terminal: z.boolean(),
+    success: z.boolean().nullable(),
+    outcome: z.enum(['succeeded', 'failed', 'timed_out', 'cancelled', 'unknown']),
+    durationMs: z.number(),
+    retryable: z.boolean(),
     direction: z.enum(['upload', 'download']), localRoot: z.string(), remoteRoot: z.string(), overwrite: z.boolean(),
     ignored: z.number(), totalFiles: z.number(), totalBytes: z.number(),
     counts: z.object({ pending: z.number(), running: z.number(), completed: z.number(), skipped: z.number(), failed: z.number(), interrupted: z.number(), unknown: z.number() }),
@@ -1094,8 +1577,11 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     inputSchema: batchPlanInput, outputSchema: batchOutputSchema,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, async (args, extra) => {
-    try { return ok(await batches.plan(args, extra.signal), 'Batch plan created. Review the manifest, then call sftp_batch_start.'); }
-    catch (error) { return fail(error); }
+    try {
+      const result = await batches.plan(args, extra.signal);
+      return ok(result, `${formatBatchPlanManifest(result)}\nReview the manifest, then call sftp_batch_start.`);
+    }
+    catch (error) { return fail(error, { connectionId: args.connectionId }); }
   });
 
   server.registerTool('sftp_batch_start', {
@@ -1104,24 +1590,37 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     annotations: transferAnnotations,
   }, ({ batchId, restart }) => {
     try { return ok(batches.start(batchId, false, restart), 'Batch started. Poll sftp_batch_status for per-file results.'); }
-    catch (error) { return fail(error); }
+    catch (error) { return fail(error, { batchId }); }
   });
 
   server.registerTool('sftp_batch_status', {
-    title: 'Poll a directory transfer', description: 'Returns counts and a paged per-file manifest, including errors and resumable checkpoint sizes.',
-    inputSchema: { batchId: z.string().min(1), offset: z.number().int().min(0).default(0), pageSize: z.number().int().min(1).max(100).default(50) },
+    title: 'Poll a directory transfer', description: 'Returns counts and a paged per-file manifest, including errors and resumable checkpoint sizes. Set onlyFailed=true to inspect only failed/interrupted/unknown items.',
+    inputSchema: {
+      batchId: z.string().min(1),
+      offset: z.number().int().min(0).default(0),
+      pageSize: z.number().int().min(1).max(100).default(50),
+      onlyFailed: z.boolean().default(false),
+    },
     outputSchema: batchOutputSchema, annotations: readAnnotations,
-  }, ({ batchId, offset, pageSize }) => {
-    try { return ok(batches.status(batchId, offset, pageSize), 'Batch status and file manifest.'); }
-    catch (error) { return fail(error); }
+  }, ({ batchId, offset, pageSize, onlyFailed }) => {
+    try { return ok(batches.status(batchId, offset, pageSize, onlyFailed), 'Batch status and file manifest.'); }
+    catch (error) { return fail(error, { batchId }); }
   });
 
   server.registerTool('sftp_batch_retry', {
-    title: 'Retry directory transfer items', description: 'Retries failed/interrupted files. Confirmed partial temporary files are checksum-validated and resumed; pass restart=true to discard resumable checkpoints and restart interrupted files from zero. Confirmed published files only retry temporary cleanup.',
-    inputSchema: { batchId: z.string().min(1), connectionId: z.string().min(1).optional(), restart: z.boolean().default(false) },
+    title: 'Retry directory transfer items', description: 'Retries failed/interrupted files and verifies unknown items. Confirmed partial temporary files are checksum-validated and resumed; pass restart=true to discard resumable checkpoints and restart interrupted files from zero (does not bypass unknown protection). Pass confirmUnknownFiles to explicitly re-transfer verified unknown items. Confirmed published files only retry temporary cleanup.',
+    inputSchema: {
+      batchId: z.string().min(1),
+      connectionId: z.string().min(1).optional(),
+      restart: z.boolean().default(false),
+      confirmUnknownFiles: z.array(z.union([
+        z.string().min(1),
+        z.object({ relativePath: z.string().min(1), verificationToken: z.string().min(1) }),
+      ])).optional(),
+    },
     outputSchema: batchOutputSchema, annotations: transferAnnotations,
-  }, ({ batchId, connectionId, restart }) => {
-    try { return ok(batches.start(batchId, true, restart, connectionId), 'Batch retry started. Poll sftp_batch_status.'); }
+  }, ({ batchId, connectionId, restart, confirmUnknownFiles }) => {
+    try { return ok(batches.start(batchId, true, restart, connectionId, confirmUnknownFiles), 'Batch retry started. Poll sftp_batch_status.'); }
     catch (error) { return fail(error); }
   });
 
@@ -1153,14 +1652,6 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     } catch (error) { return fail(error); }
   });
 
-  let shuttingDown: Promise<void> | undefined;
-  const shutdown = (): Promise<void> => {
-    shuttingDown ??= (async () => {
-      await Promise.all([tasks.shutdown(), transfers.shutdown(), batches.shutdown(), commandBatches.shutdown()]);
-      await manager.shutdown();
-    })();
-    return shuttingDown;
-  };
-
-  return { server, manager, tasks, sftp, shutdown };
+  installDynamicAuthToolsListFilter(server, caps, logger);
+  return { server, manager, tasks, shells, sftp, shutdown };
 }

@@ -29,6 +29,10 @@ export interface AttemptRequest {
   label: string;
   batchId?: string;
   signal?: AbortSignal;
+  /** 可选外部缓冲与输出回调，供 CommandBatches 接入共享全局输出内存预算。 */
+  stdoutBuffer?: OffsetBuffer;
+  stderrBuffer?: OffsetBuffer;
+  onOutput?: () => void;
 }
 
 export interface AttemptResult {
@@ -80,17 +84,19 @@ export async function runExecAttempt(
   });
 
   const { channel } = handle;
-  const stdout = new OffsetBuffer(request.maxBytesPerStream);
-  const stderr = new OffsetBuffer(request.maxBytesPerStream);
+  const stdout = request.stdoutBuffer ?? new OffsetBuffer(request.maxBytesPerStream);
+  const stderr = request.stderrBuffer ?? new OffsetBuffer(request.maxBytesPerStream);
   const stdoutDecoder = new StringDecoder('utf8');
   const stderrDecoder = new StringDecoder('utf8');
   const onStdout = (chunk: Buffer): void => {
     phase = 'receiving_output';
     stdout.push(stdoutDecoder.write(chunk));
+    request.onOutput?.();
   };
   const onStderr = (chunk: Buffer): void => {
     phase = 'receiving_output';
     stderr.push(stderrDecoder.write(chunk));
+    request.onOutput?.();
   };
   channel.on('data', onStdout);
   channel.stderr.on('data', onStderr);
@@ -101,8 +107,14 @@ export async function runExecAttempt(
 
   const stdoutTail = stdoutDecoder.end();
   const stderrTail = stderrDecoder.end();
-  if (stdoutTail !== '') stdout.push(stdoutTail);
-  if (stderrTail !== '') stderr.push(stderrTail);
+  if (stdoutTail !== '') {
+    stdout.push(stdoutTail);
+    request.onOutput?.();
+  }
+  if (stderrTail !== '') {
+    stderr.push(stderrTail);
+    request.onOutput?.();
+  }
 
   handle.release();
   const exit = handle.exited();
@@ -121,8 +133,8 @@ export async function runExecAttempt(
     stderr,
     stdoutBytes: stdout.endOffset,
     stderrBytes: stderr.endOffset,
-    stdoutTruncated: stdout.endOffset > request.maxBytesPerStream,
-    stderrTruncated: stderr.endOffset > request.maxBytesPerStream,
+    stdoutTruncated: stdout.startOffset > 0 || stdout.endOffset > request.maxBytesPerStream,
+    stderrTruncated: stderr.startOffset > 0 || stderr.endOffset > request.maxBytesPerStream,
   };
 
   if (cancelled) {

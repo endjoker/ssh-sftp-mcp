@@ -15,7 +15,8 @@ import type { ConnectionManager } from './connection-manager.js';
 import { AppError } from './errors.js';
 import { runExecAttempt, type AttemptResult, type RetryPolicy } from './exec-attempt.js';
 import type { Logger } from './logger.js';
-import { OffsetBuffer, type BufferSlice } from './offset-buffer.js';
+import { OffsetBuffer, OutputBufferBudget, type BufferSlice } from './offset-buffer.js';
+import { commandBatchUnifiedSemantics } from './tool-helpers.js';
 
 export type StepState = 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'cancelled' | 'unknown' | 'blocked';
 export type BatchState = 'queued' | 'running' | 'cancelling' | 'completed' | 'completed_with_errors' | 'cancelled' | 'unknown_after_disconnect';
@@ -72,6 +73,8 @@ interface Batch {
   id: string;
   name?: string;
   connectionId: string;
+  /** 原始目标主机与跳板链身份签名，防止重试误发到其他主机/端口/账号/指纹。 */
+  identity: string;
   stopOnError: boolean;
   maxOutputBytesPerStream: number;
   steps: BatchStep[];
@@ -98,6 +101,7 @@ const RETAIN_COUNT = 64;
 
 export class CommandBatches {
   private readonly batches = new Map<string, Batch>();
+  private readonly outputBudget: OutputBufferBudget;
   private stopping = false;
 
   constructor(
@@ -105,7 +109,11 @@ export class CommandBatches {
     private readonly manager: ConnectionManager,
     private readonly logger: Logger,
     private readonly retainCount = RETAIN_COUNT,
-  ) {}
+    outputBudget?: OutputBufferBudget,
+  ) {
+    this.outputBudget = outputBudget ?? new OutputBufferBudget(this.config.totalOutputBufferBytes);
+    this.outputBudget.register(this);
+  }
 
   start(input: BatchInput, requestSignal: AbortSignal): ReturnType<CommandBatches['summary']> {
     requestSignal.throwIfAborted();
@@ -123,8 +131,9 @@ export class CommandBatches {
       });
     }
     this.validate(input);
-    this.manager.get(input.connectionId);
+    const identity = this.identityOf(input.connectionId);
 
+    const perStreamCap = Math.min(input.maxOutputBytesPerStream, this.config.totalOutputBufferBytes);
     const steps: BatchStep[] = input.steps.map((step) => ({
       ...step,
       state: 'pending',
@@ -135,8 +144,8 @@ export class CommandBatches {
       durationMs: null,
       exitCode: null,
       signal: null,
-      stdout: new OffsetBuffer(input.maxOutputBytesPerStream),
-      stderr: new OffsetBuffer(input.maxOutputBytesPerStream),
+      stdout: new OffsetBuffer(perStreamCap),
+      stderr: new OffsetBuffer(perStreamCap),
       stdoutBytes: 0,
       stderrBytes: 0,
       stdoutTruncated: false,
@@ -150,6 +159,7 @@ export class CommandBatches {
       id: `e_${crypto.randomUUID()}`,
       ...(trimmedName ? { name: trimmedName } : {}),
       connectionId: input.connectionId,
+      identity,
       stopOnError: input.stopOnError,
       maxOutputBytesPerStream: input.maxOutputBytesPerStream,
       steps,
@@ -184,18 +194,23 @@ export class CommandBatches {
 
     const step = batch.steps.find((item) => item.id === output.stepId);
     if (!step) throw new AppError('INVALID_ARGUMENT', `Unknown step id: ${output.stepId}`);
+    const stepFinished = step.endedAt !== null && step.state !== 'running';
     const slice = (buffer: OffsetBuffer, after: number): BufferSlice & { eof: boolean } => {
       const page = buffer.slice(after, output.maxBytes);
       // 单步进入终态后不再有新增输出，无需等到整个批次结束才报告 eof。
-      const stepFinished = step.endedAt !== null && step.state !== 'running';
       return { ...page, eof: page.nextOffset >= buffer.endOffset && (stepFinished || FINISHED.has(batch.state)) };
     };
+    const stdoutPage = slice(step.stdout, output.stdoutAfterOffset);
+    const stderrPage = slice(step.stderr, output.stderrAfterOffset);
+    const outputComplete = stepFinished && step.state !== 'unknown' &&
+      !stdoutPage.dataLost && !stderrPage.dataLost && stdoutPage.eof && stderrPage.eof;
     return {
       ...summary,
       output: {
         stepId: step.id,
-        stdout: slice(step.stdout, output.stdoutAfterOffset),
-        stderr: slice(step.stderr, output.stderrAfterOffset),
+        outputComplete,
+        stdout: stdoutPage,
+        stderr: stderrPage,
       },
     };
   }
@@ -250,7 +265,14 @@ export class CommandBatches {
     }
 
     const target = connectionId ?? batch.connectionId;
-    this.manager.get(target);
+    const targetIdentity = this.identityOf(target);
+    if (targetIdentity !== batch.identity) {
+      throw new AppError(
+        'POLICY_DENIED',
+        'Target connection identity does not match the original command batch (host, port, username, host fingerprint, or jump chain differs)',
+        { hint: 'Reconnect to the original target host and user before retrying this batch.' },
+      );
+    }
     if (this.activeCount(target) >= 2) {
       throw new AppError('LIMIT_EXCEEDED', 'Only two batches may run per connection');
     }
@@ -266,6 +288,14 @@ export class CommandBatches {
     return this.summary(batch);
   }
 
+  private identityOf(connectionId: string): string {
+    const entry = this.manager.get(connectionId);
+    if (typeof this.manager.connectionIdentity === 'function') {
+      return this.manager.connectionIdentity(connectionId);
+    }
+    return JSON.stringify([[entry.host, entry.port, entry.username, entry.serverFingerprint]]);
+  }
+
   private canRetryBeforeDispatch(step: BatchStep): boolean {
     return step.state === 'failed' && step.errorCode !== undefined &&
       BEFORE_DISPATCH_CODES.has(step.errorCode) && step.retry !== 'never' && step.retryCount === 0;
@@ -276,6 +306,63 @@ export class CommandBatches {
     return this.activeCount(connectionId);
   }
 
+  retainedOutputBytes(): number {
+    let total = 0;
+    for (const batch of this.batches.values()) {
+      for (const step of batch.steps) {
+        total += step.stdout.retainedSize + step.stderr.retainedSize;
+      }
+    }
+    return total;
+  }
+
+  evictFinishedOutput(bytesToFree: number, protectId?: string): number {
+    if (bytesToFree <= 0) return 0;
+    const finished = [...this.batches.values()]
+      .filter((batch) => FINISHED.has(batch.state) && batch.id !== protectId)
+      .sort((a, b) => (a.endedAt ?? a.updatedAt) - (b.endedAt ?? b.updatedAt));
+    let freed = 0;
+    for (const batch of finished) {
+      if (freed >= bytesToFree) break;
+      for (const step of batch.steps) {
+        if (freed >= bytesToFree) break;
+        const need = bytesToFree - freed;
+        const freedOut = step.stdout.evictOldest(need);
+        if (freedOut > 0) step.stdoutTruncated = step.stdout.startOffset > 0;
+        freed += freedOut;
+        if (freed < bytesToFree) {
+          const freedErr = step.stderr.evictOldest(bytesToFree - freed);
+          if (freedErr > 0) step.stderrTruncated = step.stderr.startOffset > 0;
+          freed += freedErr;
+        }
+      }
+    }
+    return freed;
+  }
+
+  trimActiveOutput(bytesToFree: number): number {
+    if (bytesToFree <= 0) return 0;
+    const active = [...this.batches.values()]
+      .filter((batch) => !FINISHED.has(batch.state))
+      .sort((a, b) => a.createdAt - b.createdAt);
+    let freed = 0;
+    for (const batch of active) {
+      if (freed >= bytesToFree) break;
+      for (const step of batch.steps) {
+        if (freed >= bytesToFree) break;
+        const freedOut = step.stdout.evictOldest(bytesToFree - freed);
+        if (freedOut > 0) step.stdoutTruncated = step.stdout.startOffset > 0;
+        freed += freedOut;
+        if (freed < bytesToFree) {
+          const freedErr = step.stderr.evictOldest(bytesToFree - freed);
+          if (freedErr > 0) step.stderrTruncated = step.stderr.startOffset > 0;
+          freed += freedErr;
+        }
+      }
+    }
+    return freed;
+  }
+
   async shutdown(): Promise<void> {
     this.stopping = true;
     for (const batch of this.batches.values()) {
@@ -284,6 +371,13 @@ export class CommandBatches {
       }
     }
     await Promise.allSettled([...this.batches.values()].map((batch) => batch.completion).filter(Boolean));
+    for (const batch of this.batches.values()) {
+      for (const step of batch.steps) {
+        step.stdout.clearRetained();
+        step.stderr.clearRetained();
+      }
+    }
+    this.batches.clear();
   }
 
   private async run(batch: Batch, signal: AbortSignal, selected?: ReadonlySet<string>): Promise<void> {
@@ -314,16 +408,26 @@ export class CommandBatches {
         batch.updatedAt = Date.now();
 
         let result: AttemptResult | undefined;
+        const perStreamCap = Math.min(batch.maxOutputBytesPerStream, this.config.totalOutputBufferBytes);
+        step.stdout = new OffsetBuffer(perStreamCap);
+        step.stderr = new OffsetBuffer(perStreamCap);
+        step.stdoutBytes = 0;
+        step.stderrBytes = 0;
+        step.stdoutTruncated = false;
+        step.stderrTruncated = false;
         try {
           result = await runExecAttempt(this.manager, this.logger, {
             connectionId: batch.connectionId,
             command: step.command,
             timeoutMs: stepTimeoutMs,
-            maxBytesPerStream: batch.maxOutputBytesPerStream,
+            maxBytesPerStream: perStreamCap,
             retry: step.retry,
             label: step.id,
             batchId: batch.id,
             signal,
+            stdoutBuffer: step.stdout,
+            stderrBuffer: step.stderr,
+            onOutput: () => this.outputBudget.enforce(batch.id),
           });
         } catch (error) {
           const failure = error instanceof AppError ? error : new AppError('INTERNAL_ERROR', 'Batch step failed', { cause: error });
@@ -350,8 +454,11 @@ export class CommandBatches {
         step.stderr = result.stderr;
         step.stdoutBytes = result.stdoutBytes;
         step.stderrBytes = result.stderrBytes;
-        step.stdoutTruncated = result.stdoutTruncated;
-        step.stderrTruncated = result.stderrTruncated;
+        step.stdoutTruncated = result.stdoutTruncated || step.stdout.startOffset > 0;
+        step.stderrTruncated = result.stderrTruncated || step.stderr.startOffset > 0;
+        this.outputBudget.enforce(batch.id);
+        step.stdoutTruncated = step.stdoutTruncated || step.stdout.startOffset > 0;
+        step.stderrTruncated = step.stderrTruncated || step.stderr.startOffset > 0;
         step.exitCode = result.exitCode;
         step.signal = result.signal;
         step.endedAt = Date.now();
@@ -409,6 +516,7 @@ export class CommandBatches {
       batch.state = this.finalState(batch, signal.aborted);
       this.logger.info('ssh.batch.finished', { batchId: batch.id, connection: batch.connectionId.slice(0, 10), state: batch.state });
       this.prune();
+      this.outputBudget.enforce(batch.id);
     }
   }
 
@@ -466,12 +574,23 @@ export class CommandBatches {
       pending: 0, running: 0, succeeded: 0, failed: 0, timed_out: 0, cancelled: 0, unknown: 0, blocked: 0,
     };
     for (const step of batch.steps) counts[step.state] += 1;
+    const hasSafeRetryableStep = batch.steps.some((step) =>
+      step.state === 'pending' || (step.state === 'blocked' && step.attempt === 0) || this.canRetryBeforeDispatch(step));
+    const semantics = commandBatchUnifiedSemantics({
+      state: batch.state,
+      counts,
+      deadlineHit: batch.deadlineHit,
+      hasSafeRetryableStep,
+      createdAt: batch.createdAt,
+      endedAt: batch.endedAt,
+    });
     const page = batch.steps.slice(stepOffset, stepOffset + pageSize);
     return {
       batchId: batch.id,
       name: batch.name ?? null,
       connectionId: batch.connectionId,
       state: batch.state,
+      ...semantics,
       stopOnError: batch.stopOnError,
       totalSteps: batch.steps.length,
       counts,
@@ -493,8 +612,8 @@ export class CommandBatches {
         signal: step.signal,
         stdoutBytes: step.stdoutBytes,
         stderrBytes: step.stderrBytes,
-        stdoutTruncated: step.stdoutTruncated,
-        stderrTruncated: step.stderrTruncated,
+        stdoutTruncated: step.stdoutTruncated || step.stdout.startOffset > 0,
+        stderrTruncated: step.stderrTruncated || step.stderr.startOffset > 0,
         stdoutStartOffset: step.stdout.startOffset,
         stdoutNextOffset: step.stdout.endOffset,
         stderrStartOffset: step.stderr.startOffset,

@@ -465,3 +465,214 @@ test('connect：收到 AbortSignal 取消时中止建连且不残留连接', asy
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('connect(viaConnectionId)：forwardOut 取消/无应答时归还跳板槽位、清零私钥并隔离无响应跳板', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-jump-abort-'));
+  const keyPath = path.join(dir, 'id_jump_test');
+  const knownHosts = path.join(dir, 'known_hosts');
+  fs.writeFileSync(keyPath, 'SECRET-JUMP-KEY-MATERIAL', 'utf8');
+  fs.writeFileSync(knownHosts, '[10.0.1.20]:22 ssh-ed25519 AAAA\n', 'utf8');
+
+  const capturedKeyBuffers: Buffer[] = [];
+  const originalReadFileSync = fs.readFileSync;
+  fs.readFileSync = ((filePath: fs.PathOrFileDescriptor, options?: unknown) => {
+    const result = originalReadFileSync(filePath, options as never);
+    if (typeof filePath === 'string' && path.resolve(filePath) === path.resolve(keyPath) && Buffer.isBuffer(result)) {
+      capturedKeyBuffers.push(result);
+    }
+    return result;
+  }) as typeof fs.readFileSync;
+
+  try {
+    const manager = new ConnectionManager(
+      loadConfig({
+        SSH_MCP_KNOWN_HOSTS: knownHosts,
+        SSH_MCP_MAX_CHANNELS_PER_CONNECTION: '1',
+      }),
+      logger,
+      { channelOpenWatchdogMs: 70, channelCloseGraceMs: 50 },
+    );
+
+    let jumpDestroyed = 0;
+    const fakeJumpClient = Object.assign(new EventEmitter(), {
+      forwardOutCallback: undefined as ((err?: Error | null, stream?: EventEmitter) => void) | undefined,
+      forwardOut(
+        _srcIp: string,
+        _srcPort: number,
+        _dstIp: string,
+        _dstPort: number,
+        cb: (err?: Error | null, stream?: EventEmitter) => void,
+      ) {
+        this.forwardOutCallback = cb;
+      },
+      destroy() {
+        jumpDestroyed += 1;
+      },
+    });
+    const connectionsMap = (manager as unknown as {
+      connections: Map<string, Record<string, unknown>>;
+    }).connections;
+    connectionsMap.set('c_jump_hang', {
+      id: 'c_jump_hang',
+      host: '127.0.0.1',
+      port: 22,
+      username: 'jump',
+      state: 'ready',
+      authType: 'password',
+      client: fakeJumpClient,
+      connectedAt: Date.now(),
+      lastActivityAt: Date.now(),
+      operationCount: 0,
+      activeChannels: 0,
+      serverFingerprint: 'SHA256:jump',
+    });
+
+    // 1) forwardOut 期间取消：立即释放跳板槽位，且 privateKey 被清零
+    const controller = new AbortController();
+    const cancelTimer = setTimeout(() => controller.abort(), 30);
+    await assert.rejects(
+      manager.connect(
+        {
+          host: '10.0.1.20',
+          port: 22,
+          username: 'inner',
+          viaConnectionId: 'c_jump_hang',
+          auth: { type: 'keyPath', keyPath },
+        },
+        controller.signal,
+      ),
+      { code: 'TRANSFER_CANCELLED' },
+    );
+    clearTimeout(cancelTimer);
+    assert.equal(manager.stateOf('c_jump_hang'), 'ready');
+    assert.equal(connectionsMap.get('c_jump_hang')?.['activeChannels'], 0);
+    assert.equal(capturedKeyBuffers.length, 1);
+    assert.equal(capturedKeyBuffers[0]!.every((byte) => byte === 0), true);
+
+    // 2) 看门狗届满仍未收到 forwardOut 回调，应隔离无响应的跳板连接
+    await delay(100);
+    assert.equal(jumpDestroyed, 1);
+    assert.equal(manager.stateOf('c_jump_hang'), 'lost');
+
+    // 3) 跳板链路超过 MAX_JUMP_DEPTH（最多 4 跳）时直接拒绝
+    for (let i = 1; i <= 5; i += 1) {
+      connectionsMap.set(`c_hop_${i}`, {
+        id: `c_hop_${i}`,
+        host: `10.0.0.${i}`,
+        port: 22,
+        username: 'u',
+        state: 'ready',
+        authType: 'password',
+        client: new EventEmitter(),
+        connectedAt: Date.now(),
+        lastActivityAt: Date.now(),
+        operationCount: 0,
+        activeChannels: 0,
+        serverFingerprint: 'SHA256:hop',
+        ...(i > 1 ? { viaConnectionId: `c_hop_${i - 1}` } : {}),
+      });
+    }
+    await assert.rejects(
+      manager.connect({
+        host: '10.0.1.20',
+        port: 22,
+        username: 'inner',
+        viaConnectionId: 'c_hop_5',
+        auth: { type: 'keyPath', keyPath },
+      }),
+      { code: 'LIMIT_EXCEEDED' },
+    );
+  } finally {
+    fs.readFileSync = originalReadFileSync;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('connect(viaConnectionId)：并发建连在 forwardOut 等待期就受 maxConnections 限制，失败后立即归还名额', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-jump-limit-'));
+  const knownHosts = path.join(dir, 'known_hosts');
+  fs.writeFileSync(knownHosts, '[10.0.1.20]:22 ssh-ed25519 AAAA\n', 'utf8');
+  const previousPassword = process.env['SSH_MCP_PASSWORD_TEST'];
+  process.env['SSH_MCP_PASSWORD_TEST'] = 'pw';
+
+  try {
+    const manager = new ConnectionManager(
+      loadConfig({
+        SSH_MCP_KNOWN_HOSTS: knownHosts,
+        SSH_MCP_MAX_CONNECTIONS: '2',
+        SSH_MCP_MAX_CHANNELS_PER_CONNECTION: '4',
+      }),
+      logger,
+    );
+    const pendingCallbacks: Array<(err?: Error | null, stream?: EventEmitter) => void> = [];
+    const fakeJumpClient = Object.assign(new EventEmitter(), {
+      forwardOut(
+        _srcIp: string,
+        _srcPort: number,
+        _dstIp: string,
+        _dstPort: number,
+        cb: (err?: Error | null, stream?: EventEmitter) => void,
+      ) {
+        pendingCallbacks.push(cb);
+      },
+      destroy() {
+        // ignore
+      },
+    });
+    const connectionsMap = (manager as unknown as {
+      connections: Map<string, Record<string, unknown>>;
+    }).connections;
+    connectionsMap.set('c_jump_cap', {
+      id: 'c_jump_cap',
+      host: '127.0.0.1',
+      port: 22,
+      username: 'jump',
+      state: 'ready',
+      authType: 'password',
+      client: fakeJumpClient,
+      connectedAt: Date.now(),
+      lastActivityAt: Date.now(),
+      operationCount: 0,
+      activeChannels: 0,
+      serverFingerprint: 'SHA256:jump',
+    });
+
+    const p1 = manager.connect({
+      host: '10.0.1.20',
+      port: 22,
+      username: 'u1',
+      viaConnectionId: 'c_jump_cap',
+      auth: { type: 'password', passwordEnv: 'SSH_MCP_PASSWORD_TEST' },
+    });
+    const p2 = manager.connect({
+      host: '10.0.1.20',
+      port: 22,
+      username: 'u2',
+      viaConnectionId: 'c_jump_cap',
+      auth: { type: 'password', passwordEnv: 'SSH_MCP_PASSWORD_TEST' },
+    });
+
+    // p1 在 forwardOut 挂起阶段已经占住唯一剩余名额，p2 必须立刻被 LIMIT_EXCEEDED 拒绝
+    assert.equal(pendingCallbacks.length, 1);
+    await assert.rejects(p2, { code: 'LIMIT_EXCEEDED' });
+
+    // p1 的 forwardOut 失败后，预留名额必须立即归还并可供下一次建连复用
+    pendingCallbacks[0]!(new Error('connect failed'));
+    await assert.rejects(p1, { code: 'CONNECTION_LOST' });
+
+    const p3 = manager.connect({
+      host: '10.0.1.20',
+      port: 22,
+      username: 'u3',
+      viaConnectionId: 'c_jump_cap',
+      auth: { type: 'password', passwordEnv: 'SSH_MCP_PASSWORD_TEST' },
+    });
+    assert.equal(pendingCallbacks.length, 2);
+    pendingCallbacks[1]!(new Error('connect failed'));
+    await assert.rejects(p3, { code: 'CONNECTION_LOST' });
+  } finally {
+    if (previousPassword === undefined) delete process.env['SSH_MCP_PASSWORD_TEST'];
+    else process.env['SSH_MCP_PASSWORD_TEST'] = previousPassword;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

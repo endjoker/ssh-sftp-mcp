@@ -9,9 +9,124 @@
 
 import type { ClientChannel } from 'ssh2';
 import { StringDecoder } from 'node:string_decoder';
+import type { Config } from './config.js';
 import type { ConnectionManager } from './connection-manager.js';
+import { resolvePrefixedEnvSecret } from './credentials.js';
 import { AppError } from './errors.js';
 import type { Logger } from './logger.js';
+
+export const MAX_EXEC_STDIN_BYTES = 65_536;
+
+export interface ExecStdinInput {
+  stdin?: string;
+  stdinEnv?: string;
+  stdinAppendNewline?: boolean;
+}
+
+/** 解析 exec 一次性标准输入；stdin 与 stdinEnv 互斥，且 stdinEnv 受前缀保护。 */
+export function resolveExecStdin(
+  input: ExecStdinInput,
+  config?: Config,
+  env: NodeJS.ProcessEnv = process.env,
+): Buffer | undefined {
+  if (input.stdin !== undefined && input.stdinEnv !== undefined) {
+    throw new AppError('INVALID_ARGUMENT', 'stdin 与 stdinEnv 不能同时传入');
+  }
+  if (input.stdin === undefined && input.stdinEnv === undefined) return undefined;
+
+  let text: string;
+  const appendNewline = input.stdinAppendNewline ?? (input.stdinEnv !== undefined);
+  if (input.stdinEnv !== undefined) {
+    if (!config) throw new AppError('INTERNAL_ERROR', '缺少服务配置，无法读取 stdinEnv');
+    text = resolvePrefixedEnvSecret(input.stdinEnv, config, env, 'stdinEnv', 'stdin 凭据');
+  } else {
+    text = input.stdin!;
+  }
+  if (appendNewline && !text.endsWith('\n')) {
+    text += '\n';
+  }
+  const buffer = Buffer.from(text, 'utf8');
+  if (buffer.length > MAX_EXEC_STDIN_BYTES) {
+    buffer.fill(0);
+    throw new AppError('INVALID_ARGUMENT', `stdin 大小不能超过 ${MAX_EXEC_STDIN_BYTES} 字节`);
+  }
+  return buffer;
+}
+
+/**
+ * 向 exec 通道写入一次性标准输入并在写入回调确认消费后发送 EOF；
+ * 若写入排队、失败、通道提前关闭或外部取消，确保在缓冲区安全释放后再清零，避免提前覆写为 NUL。
+ */
+export function writeAndCloseExecStdin(
+  channel: ClientChannel,
+  buffer: Buffer | undefined,
+  signal?: AbortSignal,
+): () => void {
+  if (!buffer) return () => undefined;
+
+  let wiped = false;
+  let cancelled = false;
+
+  const wipe = (): void => {
+    if (wiped) return;
+    wiped = true;
+    channel.off('close', onChannelClose);
+    channel.off('error', onChannelError);
+    signal?.removeEventListener('abort', onAbort);
+    buffer.fill(0);
+  };
+  const onChannelClose = (): void => {
+    wipe();
+  };
+  const onChannelError = (): void => {
+    wipe();
+  };
+  const onAbort = (): void => {
+    cancelled = true;
+    signal?.removeEventListener('abort', onAbort);
+  };
+
+  if (signal?.aborted) {
+    cancelled = true;
+    wipe();
+    return onAbort;
+  }
+
+  if (buffer.length === 0) {
+    wipe();
+    try {
+      channel.end();
+    } catch {
+      // 通道可能正在关闭，忽略写入竞态由后续关闭逻辑兜底。
+    }
+    return onAbort;
+  }
+
+  channel.once('close', onChannelClose);
+  channel.once('error', onChannelError);
+  signal?.addEventListener('abort', onAbort, { once: true });
+
+  let queued = false;
+  try {
+    channel.write(buffer, (error?: Error | null) => {
+      const wasCancelled = cancelled;
+      wipe();
+      if (!error && !wasCancelled) {
+        try {
+          channel.end();
+        } catch {
+          // 通道可能正在关闭，忽略写入竞态由后续关闭逻辑兜底。
+        }
+      }
+    });
+    queued = true;
+  } catch {
+    // 通道可能正在关闭，忽略写入竞态由后续关闭逻辑兜底。
+    if (!queued) wipe();
+  }
+
+  return onAbort;
+}
 
 export interface ExecExitState {
   code: number | null;
@@ -308,7 +423,14 @@ export async function execCommand(
   timeoutMs: number,
   maxOutputBytes: number,
   logger: Logger,
-  options: { retry?: 'never' | 'before-dispatch'; signal?: AbortSignal } = {},
+  options: {
+    retry?: 'never' | 'before-dispatch';
+    signal?: AbortSignal;
+    config?: Config;
+    stdin?: string;
+    stdinEnv?: string;
+    stdinAppendNewline?: boolean;
+  } = {},
 ): Promise<ExecResult> {
   if (typeof command !== 'string' || command.trim() === '') {
     throw new AppError('INVALID_ARGUMENT', 'command 不能为空');
@@ -317,6 +439,14 @@ export async function execCommand(
     throw new AppError('INVALID_ARGUMENT', 'command 过长（上限 100000 字符）');
   }
 
+  const stdinBuffer = resolveExecStdin(
+    {
+      ...(options.stdin !== undefined ? { stdin: options.stdin } : {}),
+      ...(options.stdinEnv !== undefined ? { stdinEnv: options.stdinEnv } : {}),
+      ...(options.stdinAppendNewline !== undefined ? { stdinAppendNewline: options.stdinAppendNewline } : {}),
+    },
+    options.config,
+  );
   const startedAt = Date.now();
   const deadlineAt = startedAt + timeoutMs;
   let handle: ExecChannelHandle;
@@ -324,6 +454,7 @@ export async function execCommand(
     ({ handle } = await openExecChannelWithRetry(manager, connectionId, command, 'ssh_exec', logger,
       options.retry ?? 'before-dispatch', options.signal, deadlineAt));
   } catch (error) {
+    stdinBuffer?.fill(0);
     if (!(error instanceof AppError) || error.code !== 'COMMAND_RESULT_UNKNOWN') throw error;
     if (options.signal?.aborted) throw abortError(options.signal);
     logger.warn('ssh.exec.result_unknown', { connection: connectionId.slice(0, 10), phase: 'opening_channel' });
@@ -364,8 +495,10 @@ export async function execCommand(
   const onStderr = (chunk: Buffer): void => append('stderr', chunk);
   channel.on('data', onStdout);
   channel.stderr.on('data', onStderr);
+  const disposeStdin = writeAndCloseExecStdin(channel, stdinBuffer, options.signal);
   const { timedOut, cancelled } = await waitForExecCompletion(manager, connectionId, handle, deadlineAt,
     options.signal, (error) => logger.warn('ssh.exec.channel_error', { message: error.message }));
+  disposeStdin();
   channel.off('data', onStdout);
   channel.stderr.off('data', onStderr);
 

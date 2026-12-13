@@ -14,8 +14,18 @@ import type { Config } from './config.js';
 import type { ConnectionManager } from './connection-manager.js';
 import { AppError } from './errors.js';
 import type { Logger } from './logger.js';
-import { OffsetBuffer } from './offset-buffer.js';
-import { monitorExecChannel, openExecChannel } from './ssh-exec.js';
+import { OffsetBuffer, OutputBufferBudget } from './offset-buffer.js';
+import {
+  monitorExecChannel,
+  openExecChannelWithRetry,
+  resolveExecStdin,
+  writeAndCloseExecStdin,
+  type ExecStdinInput,
+} from './ssh-exec.js';
+
+export interface StartTaskOptions extends ExecStdinInput {
+  retryPolicy?: 'never' | 'before-dispatch';
+}
 
 export type TaskState =
   | 'running'
@@ -40,11 +50,14 @@ export interface TaskSummary {
 }
 
 export interface TaskPollResult extends TaskSummary {
+  outputComplete: boolean;
   stdout: {
     text: string;
     fromOffset: number;
     nextOffset: number;
     droppedBeforeOffset: number;
+    droppedBytes: number;
+    dataLost: boolean;
     truncatedInSlice: boolean;
     eof: boolean;
   };
@@ -53,6 +66,8 @@ export interface TaskPollResult extends TaskSummary {
     fromOffset: number;
     nextOffset: number;
     droppedBeforeOffset: number;
+    droppedBytes: number;
+    dataLost: boolean;
     truncatedInSlice: boolean;
     eof: boolean;
   };
@@ -68,6 +83,7 @@ interface Task {
   state: TaskState;
   createdAt: number;
   updatedAt: number;
+  lastAccessedAt: number;
   endedAt: number | null;
   exitCode: number | null;
   signal: string | null;
@@ -75,6 +91,7 @@ interface Task {
   note?: string;
   stdout: OffsetBuffer;
   stderr: OffsetBuffer;
+  listeners: Set<() => void>;
   closeConfirmed: boolean;
   stop?: () => void;
   finish?: (confirmed: boolean) => void;
@@ -84,7 +101,12 @@ interface Task {
   lifetimeTimer?: NodeJS.Timeout;
   cleanupTimer?: NodeJS.Timeout;
   closed: boolean;
+  /** 在单次 ssh_exec 内同步完成且输出全部读完的短任务，默认不污染 job_inspect(list)。 */
+  ephemeral?: boolean;
 }
+
+const EPHEMERAL_TASK_TTL_MS = 5_000;
+const MAX_EPHEMERAL_TASKS = 32;
 
 const FINISHED_STATES = new Set<TaskState>([
   'channel_closed',
@@ -97,27 +119,33 @@ const FINISHED_STATES = new Set<TaskState>([
 export class TaskManager {
   private readonly tasks = new Map<string, Task>();
   private readonly unsubscribe: () => void;
+  private readonly outputBudget: OutputBufferBudget;
+  private pendingTasks = 0;
   private shutdownFlag = false;
 
   constructor(
     private readonly config: Config,
     private readonly manager: ConnectionManager,
     private readonly logger: Logger,
+    outputBudget?: OutputBufferBudget,
   ) {
+    this.outputBudget = outputBudget ?? new OutputBufferBudget(this.config.totalOutputBufferBytes);
+    this.outputBudget.register(this);
     const handler = (connectionId: string): void => this.handleConnectionLost(connectionId);
     this.manager.onConnectionLost(handler);
     this.unsubscribe = () => this.manager.off('lost', handler);
   }
 
   private activeCount(): number {
-    let count = 0;
+    let count = this.pendingTasks;
     for (const task of this.tasks.values()) {
       if (!FINISHED_STATES.has(task.state)) count += 1;
     }
     return count;
   }
 
-  async start(connectionId: string, command: string, timeoutMs: number, signal?: AbortSignal): Promise<TaskSummary> {
+  /** 在异步打开 exec 通道前原子预留任务名额，防止并发请求突破 maxTasks。 */
+  private reserveTaskSlot(): () => void {
     if (this.shutdownFlag) {
       throw new AppError('INTERNAL_ERROR', '服务正在关闭，不再接受新任务');
     }
@@ -126,81 +154,143 @@ export class TaskManager {
         hint: '先轮询/取消已有任务，或调大 SSH_MCP_MAX_TASKS。',
       });
     }
-
-    const deadlineAt = Date.now() + timeoutMs;
-    const handle = await openExecChannel(this.manager, connectionId, command, 'ssh_exec_start', {
-      ...(signal ? { signal } : {}),
-      // 启动调用本身也必须有时限；否则 exec 确认丢失会一直占用申请方。
-      deadlineAt,
-    });
-    const id = `t_${crypto.randomBytes(16).toString('hex')}`;
-    const now = Date.now();
-
-    const task: Task = {
-      id,
-      connectionId,
-      state: 'running',
-      createdAt: now,
-      updatedAt: now,
-      endedAt: null,
-      exitCode: null,
-      signal: null,
-      cancelRequested: false,
-      stdout: new OffsetBuffer(this.config.taskOutputBufferBytes),
-      stderr: new OffsetBuffer(this.config.taskOutputBufferBytes),
-      closeConfirmed: false,
-      closed: false,
+    this.pendingTasks += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.pendingTasks = Math.max(0, this.pendingTasks - 1);
     };
-    this.tasks.set(id, task);
+  }
 
-    const stdoutDecoder = new StringDecoder('utf8');
-    const stderrDecoder = new StringDecoder('utf8');
+  async start(
+    connectionId: string,
+    command: string,
+    timeoutMs: number,
+    signal?: AbortSignal,
+    options: StartTaskOptions = {},
+  ): Promise<TaskSummary> {
+    if (this.shutdownFlag) {
+      throw new AppError('INTERNAL_ERROR', '服务正在关闭，不再接受新任务');
+    }
+    if (typeof command !== 'string' || command.trim() === '') {
+      throw new AppError('INVALID_ARGUMENT', 'command 不能为空');
+    }
+    if (command.length > 100_000) {
+      throw new AppError('INVALID_ARGUMENT', 'command 过长（上限 100000 字符）');
+    }
+    signal?.throwIfAborted();
 
-    const { channel } = handle;
-    const onStdout = (chunk: Buffer): void => {
-      task.stdout.push(stdoutDecoder.write(chunk));
-      task.updatedAt = Date.now();
-    };
-    const onStderr = (chunk: Buffer): void => {
-      task.stderr.push(stderrDecoder.write(chunk));
-      task.updatedAt = Date.now();
-    };
-    channel.on('data', onStdout);
-    channel.stderr.on('data', onStderr);
-    const lifecycle = monitorExecChannel(this.manager, connectionId, handle, (error) => {
-      this.logger.warn('ssh.task.channel_error', { task: id.slice(0, 10), message: error.message });
-    });
-    task.stop = lifecycle.stop;
-    const finish = (confirmed: boolean): void => {
-      if (task.closed) return;
-      channel.off('data', onStdout);
-      channel.stderr.off('data', onStderr);
-      task.stdout.push(stdoutDecoder.end());
-      task.stderr.push(stderrDecoder.end());
-      handle.release();
-      const exit = handle.exited();
-      task.exitCode = exit.code;
-      task.signal = exit.signal;
-      this.finishTask(task, confirmed);
-    };
-    task.finish = finish;
-    task.completion = lifecycle.done.then(finish);
+    const stdinBuffer = resolveExecStdin(options, this.config);
+    let releaseSlot: (() => void) | undefined;
+    try {
+      releaseSlot = this.reserveTaskSlot();
+      const deadlineAt = Date.now() + timeoutMs;
+      const { handle } = await openExecChannelWithRetry(
+        this.manager,
+        connectionId,
+        command,
+        this.config.toolset === 'full' ? 'ssh_exec_start' : 'ssh_exec',
+        this.logger,
+        options.retryPolicy ?? 'never',
+        signal,
+        deadlineAt,
+      );
+      if (this.shutdownFlag) {
+        try { handle.channel.close(); } catch { /* 忽略 */ }
+        handle.release();
+        throw new AppError('INTERNAL_ERROR', '服务正在关闭，不再接受新任务');
+      }
+      const id = `t_${crypto.randomBytes(16).toString('hex')}`;
+      const now = Date.now();
 
-    const expire = (note: string): void => {
-      const exit = handle.exited();
-      if (task.closed || task.cancelRequested || exit.code !== null || exit.signal !== null) return;
-      task.expiryNote ??= note;
-      lifecycle.stop();
-    };
-    task.execTimer = setTimeout(() => expire(`任务执行时限（${timeoutMs}ms）已到，远端进程是否终止未确认。`),
-      Math.max(0, deadlineAt - Date.now()));
-    task.execTimer.unref?.();
-    task.lifetimeTimer = setTimeout(() => expire(`任务存活时限（${this.config.taskMaxLifetimeMs}ms）已到，远端进程是否终止未确认。`),
-      this.config.taskMaxLifetimeMs);
-    task.lifetimeTimer.unref?.();
+        const perStreamCap = Math.min(this.config.taskOutputBufferBytes, this.config.totalOutputBufferBytes);
+        const task: Task = {
+        id,
+        connectionId,
+        state: 'running',
+        createdAt: now,
+        updatedAt: now,
+        lastAccessedAt: now,
+        endedAt: null,
+        exitCode: null,
+        signal: null,
+        cancelRequested: false,
+        stdout: new OffsetBuffer(perStreamCap),
+        stderr: new OffsetBuffer(perStreamCap),
+        listeners: new Set(),
+        closeConfirmed: false,
+        closed: false,
+      };
+      this.tasks.set(id, task);
+      releaseSlot();
 
-    this.logger.info('ssh.task.started', { task: id.slice(0, 10), connection: connectionId.slice(0, 10) });
-    return this.summary(task);
+      const stdoutDecoder = new StringDecoder('utf8');
+      const stderrDecoder = new StringDecoder('utf8');
+
+      const { channel } = handle;
+      const notify = (): void => {
+        for (const listener of [...task.listeners]) listener();
+      };
+      const onStdout = (chunk: Buffer): void => {
+        task.stdout.push(stdoutDecoder.write(chunk));
+        task.updatedAt = Date.now();
+        this.outputBudget.enforce(task.id);
+        notify();
+      };
+      const onStderr = (chunk: Buffer): void => {
+        task.stderr.push(stderrDecoder.write(chunk));
+        task.updatedAt = Date.now();
+        this.outputBudget.enforce(task.id);
+        notify();
+      };
+      channel.on('data', onStdout);
+      channel.stderr.on('data', onStderr);
+      const disposeStdin = writeAndCloseExecStdin(channel, stdinBuffer);
+      const lifecycle = monitorExecChannel(this.manager, connectionId, handle, (error) => {
+        this.logger.warn('ssh.task.channel_error', { task: id.slice(0, 10), message: error.message });
+      });
+      task.stop = () => {
+        disposeStdin();
+        lifecycle.stop();
+      };
+      const finish = (confirmed: boolean): void => {
+        if (task.closed) return;
+        disposeStdin();
+        channel.off('data', onStdout);
+        channel.stderr.off('data', onStderr);
+        task.stdout.push(stdoutDecoder.end());
+        task.stderr.push(stderrDecoder.end());
+        handle.release();
+        const exit = handle.exited();
+        task.exitCode = exit.code;
+        task.signal = exit.signal;
+        this.finishTask(task, confirmed);
+      };
+      task.finish = finish;
+      task.completion = lifecycle.done.then(finish);
+
+      const expire = (note: string): void => {
+        const exit = handle.exited();
+        if (task.closed || task.cancelRequested || exit.code !== null || exit.signal !== null) return;
+        task.expiryNote ??= note;
+        lifecycle.stop();
+      };
+      task.execTimer = setTimeout(() => expire(`任务执行时限（${timeoutMs}ms）已到，远端进程是否终止未确认。`),
+        Math.max(0, deadlineAt - Date.now()));
+      task.execTimer.unref?.();
+      task.lifetimeTimer = setTimeout(() => expire(`任务存活时限（${this.config.taskMaxLifetimeMs}ms）已到，远端进程是否终止未确认。`),
+        this.config.taskMaxLifetimeMs);
+      task.lifetimeTimer.unref?.();
+
+      this.logger.info('ssh.task.started', { task: id.slice(0, 10), connection: connectionId.slice(0, 10) });
+      return this.summary(task);
+    } catch (error) {
+      stdinBuffer?.fill(0);
+      throw error;
+    } finally {
+      releaseSlot?.();
+    }
   }
 
   private finishTask(task: Task, confirmed: boolean): void {
@@ -237,6 +327,7 @@ export class TaskManager {
 
     task.endedAt = Date.now();
     task.updatedAt = task.endedAt;
+    for (const listener of [...task.listeners]) listener();
 
     this.logger.info('ssh.task.finished', {
       task: task.id.slice(0, 10),
@@ -247,6 +338,8 @@ export class TaskManager {
     if (!this.shutdownFlag) {
       task.cleanupTimer = setTimeout(() => this.tasks.delete(task.id), 5 * 60_000);
       task.cleanupTimer.unref?.();
+      this.pruneRetained();
+      this.outputBudget.enforce(task.id);
     }
   }
 
@@ -268,18 +361,166 @@ export class TaskManager {
 
   poll(taskId: string, stdoutAfterOffset: number, stderrAfterOffset: number, maxBytes: number): TaskPollResult {
     const task = this.get(taskId);
+    task.lastAccessedAt = Date.now();
     const stdout = task.stdout.slice(stdoutAfterOffset, maxBytes);
     const stderr = task.stderr.slice(stderrAfterOffset, maxBytes);
     const finished = FINISHED_STATES.has(task.state);
+    const stdoutEof = finished && stdout.nextOffset >= task.stdout.endOffset;
+    const stderrEof = finished && stderr.nextOffset >= task.stderr.endOffset;
+    const outputComplete = finished && task.state !== 'unknown_after_disconnect' &&
+      !stdout.dataLost && !stderr.dataLost && stdoutEof && stderrEof;
     return {
       ...this.summary(task),
-      stdout: { ...stdout, eof: finished && stdout.nextOffset >= task.stdout.endOffset },
-      stderr: { ...stderr, eof: finished && stderr.nextOffset >= task.stderr.endOffset },
+      outputComplete,
+      stdout: { ...stdout, eof: stdoutEof },
+      stderr: { ...stderr, eof: stderrEof },
       buffer: {
         stdout: { endOffset: task.stdout.endOffset, startOffset: task.stdout.startOffset },
         stderr: { endOffset: task.stderr.endOffset, startOffset: task.stderr.startOffset },
       },
     };
+  }
+
+  /** 事件驱动长轮询：有新输出、数据淘汰或状态终结时立即唤醒；客户端取消只解除监听，不取消后台任务。 */
+  async waitForUpdate(
+    taskId: string,
+    stdoutAfterOffset: number,
+    stderrAfterOffset: number,
+    waitMs: number,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const task = this.get(taskId);
+    if (waitMs <= 0) return;
+    const hasUpdate = (): boolean =>
+      FINISHED_STATES.has(task.state) ||
+      task.stdout.endOffset > stdoutAfterOffset ||
+      task.stderr.endOffset > stderrAfterOffset ||
+      task.stdout.startOffset > stdoutAfterOffset ||
+      task.stderr.startOffset > stderrAfterOffset;
+    if (hasUpdate() || signal?.aborted) return;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        task.listeners.delete(check);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const check = (): void => {
+        if (hasUpdate()) done();
+      };
+      task.listeners.add(check);
+      signal?.addEventListener('abort', done, { once: true });
+      timer = setTimeout(done, waitMs);
+      timer.unref?.();
+      check();
+    });
+  }
+
+  activeCountFor(connectionId: string): number {
+    let count = 0;
+    for (const task of this.tasks.values()) {
+      if (!FINISHED_STATES.has(task.state) && task.connectionId === connectionId) count += 1;
+    }
+    return count;
+  }
+
+  retainedOutputBytes(): number {
+    let total = 0;
+    for (const task of this.tasks.values()) {
+      total += task.stdout.retainedSize + task.stderr.retainedSize;
+    }
+    return total;
+  }
+
+  stats(): {
+    activeTasks: number;
+    pendingTasks: number;
+    retainedTasks: number;
+    maxTasks: number;
+    maxRetainedTasks: number;
+    outputBufferBytes: number;
+  } {
+    let running = 0;
+    for (const task of this.tasks.values()) {
+      if (!FINISHED_STATES.has(task.state)) running += 1;
+    }
+    return {
+      activeTasks: running,
+      pendingTasks: this.pendingTasks,
+      retainedTasks: this.tasks.size,
+      maxTasks: this.config.maxTasks,
+      maxRetainedTasks: this.config.maxRetainedTasks,
+      outputBufferBytes: this.retainedOutputBytes(),
+    };
+  }
+
+  private deleteTask(task: Task): void {
+    if (task.cleanupTimer) clearTimeout(task.cleanupTimer);
+    this.tasks.delete(task.id);
+  }
+
+  private pruneRetained(): void {
+    const finished: Task[] = [];
+    for (const task of this.tasks.values()) {
+      if (FINISHED_STATES.has(task.state)) finished.push(task);
+    }
+    if (finished.length <= this.config.maxRetainedTasks) return;
+    // 优先淘汰 ephemeral 短任务，其次按最久未访问/最早结束淘汰。
+    finished.sort((a, b) => {
+      if (Boolean(a.ephemeral) !== Boolean(b.ephemeral)) return a.ephemeral ? -1 : 1;
+      return (a.lastAccessedAt || a.endedAt || a.updatedAt) - (b.lastAccessedAt || b.endedAt || b.updatedAt);
+    });
+    const excess = finished.length - this.config.maxRetainedTasks;
+    for (let i = 0; i < excess; i += 1) {
+      this.deleteTask(finished[i]!);
+    }
+  }
+
+  evictFinishedOutput(bytesToFree: number, protectId?: string): number {
+    if (bytesToFree <= 0) return 0;
+    const finished: Task[] = [];
+    for (const task of this.tasks.values()) {
+      if (FINISHED_STATES.has(task.state) && task.id !== protectId) finished.push(task);
+    }
+    finished.sort((a, b) => {
+      if (Boolean(a.ephemeral) !== Boolean(b.ephemeral)) return a.ephemeral ? -1 : 1;
+      return (a.lastAccessedAt || a.endedAt || a.updatedAt) - (b.lastAccessedAt || b.endedAt || b.updatedAt);
+    });
+    let freed = 0;
+    for (const victim of finished) {
+      if (freed >= bytesToFree) break;
+      const size = victim.stdout.retainedSize + victim.stderr.retainedSize;
+      if (size === 0) continue;
+      if (protectId === undefined) {
+        // 兜底裁剪受保护刚结束项：保留任务记录但精确裁剪其缓冲头部，避免调用方拿不到任务元信息
+        freed += victim.stdout.evictOldest(bytesToFree - freed);
+        if (freed < bytesToFree) freed += victim.stderr.evictOldest(bytesToFree - freed);
+      } else {
+        // 仅释放历史输出缓冲、保留任务元信息（仍由 maxRetainedTasks 与 TTL 控制淘汰），与 ShellManager/CommandBatches 语义一致。
+        freed += victim.stdout.clearRetained() + victim.stderr.clearRetained();
+      }
+    }
+    return freed;
+  }
+
+  trimActiveOutput(bytesToFree: number): number {
+    if (bytesToFree <= 0) return 0;
+    const active = [...this.tasks.values()]
+      .filter((task) => !FINISHED_STATES.has(task.state))
+      .sort((a, b) => a.createdAt - b.createdAt);
+    let freed = 0;
+    for (const item of active) {
+      if (freed >= bytesToFree) break;
+      freed += item.stdout.evictOldest(bytesToFree - freed);
+      if (freed < bytesToFree) {
+        freed += item.stderr.evictOldest(bytesToFree - freed);
+      }
+    }
+    return freed;
   }
 
   async cancel(taskId: string): Promise<TaskSummary & { channelCloseConfirmed: boolean }> {
@@ -293,6 +534,74 @@ export class TaskManager {
       await task.completion;
     }
     return { ...this.summary(task), channelCloseConfirmed: task.closeConfirmed };
+  }
+
+  async wait(taskId: string, waitMs: number, signal?: AbortSignal): Promise<boolean> {
+    const task = this.get(taskId);
+    if (FINISHED_STATES.has(task.state) || !task.completion) return true;
+    if (waitMs <= 0) return false;
+    const completion = task.completion;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      if (signal?.aborted) {
+        done();
+        return;
+      }
+      signal?.addEventListener('abort', done, { once: true });
+      timer = setTimeout(done, waitMs);
+      timer.unref?.();
+      void completion.then(done, done);
+    });
+    return FINISHED_STATES.has(task.state);
+  }
+
+  markEphemeral(taskId: string): void {
+    const task = this.tasks.get(taskId);
+    if (!task || !FINISHED_STATES.has(task.state)) return;
+    task.ephemeral = true;
+    // 短命同步任务已完成且输出全部读完：缩短清理窗口并限制堆积，避免大输出缓冲常驻内存。
+    if (task.cleanupTimer) clearTimeout(task.cleanupTimer);
+    task.cleanupTimer = setTimeout(() => {
+      this.tasks.delete(task.id);
+    }, EPHEMERAL_TASK_TTL_MS);
+    task.cleanupTimer.unref?.();
+
+    const ephemerals: Task[] = [];
+    for (const item of this.tasks.values()) {
+      if (item.ephemeral && FINISHED_STATES.has(item.state)) ephemerals.push(item);
+    }
+    if (ephemerals.length > MAX_EPHEMERAL_TASKS) {
+      ephemerals.sort((a, b) => (a.endedAt ?? a.updatedAt) - (b.endedAt ?? b.updatedAt));
+      const excess = ephemerals.length - MAX_EPHEMERAL_TASKS;
+      for (let i = 0; i < excess; i += 1) {
+        const victim = ephemerals[i]!;
+        if (victim.id === task.id) continue;
+        if (victim.cleanupTimer) clearTimeout(victim.cleanupTimer);
+        this.tasks.delete(victim.id);
+      }
+    }
+  }
+
+  list(options: { activeOnly?: boolean; includeEphemeral?: boolean; connectionId?: string } = {}): TaskSummary[] {
+    const activeOnly = options.activeOnly ?? false;
+    const includeEphemeral = options.includeEphemeral ?? false;
+    return [...this.tasks.values()]
+      .filter((task) => {
+        if (activeOnly && FINISHED_STATES.has(task.state)) return false;
+        if (!includeEphemeral && task.ephemeral) return false;
+        if (options.connectionId !== undefined && task.connectionId !== options.connectionId) return false;
+        return true;
+      })
+      .reverse()
+      .map((task) => this.summary(task));
   }
 
   listActive(): TaskSummary[] {

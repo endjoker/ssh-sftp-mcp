@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import { test } from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
+  ALLOWED_HOST_KEY_ALGORITHMS,
   fingerprintOf,
   keyTypeOf,
+  LEGACY_HOST_KEY_ALGORITHMS,
+  matchesLegacyHostAllowlist,
   preferredHostKeyAlgorithms,
+  rememberHostKey,
+  resolveHostKeyAlgorithms,
   verifyHostKey,
   verdictToError,
 } from '../../src/known-hosts.js';
@@ -19,6 +29,51 @@ function keyBlob(type = 'ssh-ed25519', seed = 7): Buffer {
 function line(hosts: string, blob: Buffer, marker?: string): string {
   return `${marker ? `${marker} ` : ''}${hosts} ${keyTypeOf(blob)} ${blob.toString('base64')}`;
 }
+
+function trustFile(t: TestContext): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-mcp-known-hosts-'));
+  t.after(() => {
+    for (const entry of fs.readdirSync(dir)) fs.unlinkSync(path.join(dir, entry));
+    fs.rmdirSync(dir);
+  });
+  return path.join(dir, 'known_hosts');
+}
+
+test('known_hosts rejects key types containing whitespace, high bytes or an unknown algorithm', async (t) => {
+  const file = trustFile(t);
+  const highByte = keyBlob();
+  highByte[4] = highByte[4]! + 128;
+  for (const blob of [keyBlob('ssh-ed25519\nnew-host'), keyBlob('ssh-rsa other'), keyBlob('ssh-dss'), highByte]) {
+    await assert.rejects(rememberHostKey(file, true, 'example.com', 22, blob), { code: 'HOST_KEY_NOT_TRUSTED' });
+  }
+  assert.equal(fs.existsSync(file), false);
+});
+
+test('contended known_hosts registration retries and concurrent requests append only once', async (t) => {
+  const file = trustFile(t);
+  const lock = file + '.ssh-mcp.lock';
+  const key = keyBlob();
+  fs.writeFileSync(file, '# existing content');
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+  const contenders = Array.from({ length: 4 }, () => rememberHostKey(file, false, 'example.com', 2222, key));
+  await Promise.all([Promise.all(contenders), delay(100).then(() => fs.unlinkSync(lock))]);
+  assert.equal(fs.readFileSync(file, 'utf8'), '# existing content\n' + line('[example.com]:2222', key) + '\n');
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('a stale known_hosts lock left by a dead process is recovered', async (t) => {
+  const file = trustFile(t);
+  const lock = file + '.ssh-mcp.lock';
+  const child = spawnSync(process.execPath, ['-e', '']);
+  assert.equal(child.status, 0);
+  const old = new Date(Date.now() - 60_000);
+  fs.writeFileSync(lock, JSON.stringify({ pid: child.pid, createdAt: old.getTime() }));
+  fs.utimesSync(lock, old, old);
+  await rememberHostKey(file, true, 'example.com', 22, keyBlob());
+  assert.match(fs.readFileSync(file, 'utf8'), /^example\.com ssh-ed25519 /);
+  assert.equal(fs.existsSync(lock), false);
+  assert.equal(fs.existsSync(lock + '.recover'), false);
+});
 
 test('keyTypeOf / fingerprintOf 生成 OpenSSH 风格值', () => {
   const blob = keyBlob();
@@ -135,4 +190,42 @@ test('拒连错误展示对端指纹并标注待核验', () => {
   assert.match(error.message, /SHA256:/);
   assert.match(error.message, /待独立核验/);
   assert.equal(error.details?.['serverFingerprint'], fingerprintOf(offered));
+});
+
+test('matchesLegacyHostAllowlist 与 resolveHostKeyAlgorithms：默认禁用 ssh-rsa，开启后排在末尾并遵守白名单', () => {
+  const rsa = keyBlob('ssh-rsa');
+  const content = line('[10.0.0.8]:2222', rsa);
+
+  const strict = resolveHostKeyAlgorithms(content, '10.0.0.8', 2222, false);
+  assert.equal(strict.includes('ssh-rsa'), false);
+  assert.deepEqual(strict.slice(0, 2), ['rsa-sha2-512', 'rsa-sha2-256']);
+  assert.equal(strict.length, ALLOWED_HOST_KEY_ALGORITHMS.length);
+
+  const legacy = resolveHostKeyAlgorithms(content, '10.0.0.8', 2222, true);
+  assert.equal(legacy[legacy.length - 1], LEGACY_HOST_KEY_ALGORITHMS[0]);
+  assert.deepEqual(legacy.slice(0, 2), ['rsa-sha2-512', 'rsa-sha2-256']);
+
+  assert.equal(matchesLegacyHostAllowlist([], '10.0.0.8', 2222), true);
+  assert.equal(matchesLegacyHostAllowlist(['[10.0.0.8]:2222', '*.legacy.local'], '10.0.0.8', 2222), true);
+  assert.equal(matchesLegacyHostAllowlist(['10.0.0.8'], '10.0.0.8', 2222), false);
+  assert.equal(matchesLegacyHostAllowlist(['*.legacy.local', '!bad.legacy.local'], 'ok.legacy.local', 22), true);
+  assert.equal(matchesLegacyHostAllowlist(['*.legacy.local', '!bad.legacy.local'], 'bad.legacy.local', 22), false);
+});
+
+test('rememberHostKey 能自动回收超过 30 秒且 JSON 损坏或残留 .recover 的陈旧锁', async (t) => {
+  const file = trustFile(t);
+  const lockPath = `${file}.ssh-mcp.lock`;
+  const recoverPath = `${lockPath}.recover`;
+  fs.writeFileSync(lockPath, '{"pid": 999999'); // 截断损坏 JSON
+  fs.writeFileSync(recoverPath, '');
+  const old = new Date(Date.now() - 60_000);
+  fs.utimesSync(lockPath, old, old);
+  fs.utimesSync(recoverPath, old, old);
+
+  const key = keyBlob('ssh-ed25519', 42);
+  await rememberHostKey(file, true, '10.0.0.99', 22, key);
+  const content = fs.readFileSync(file, 'utf8');
+  assert.equal(verifyHostKey(content, '10.0.0.99', 22, key).result, 'match');
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.equal(fs.existsSync(recoverPath), false);
 });

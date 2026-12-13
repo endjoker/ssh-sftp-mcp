@@ -5,8 +5,8 @@
 //   E2E_USERNAME=test E2E_HOST=127.0.0.1 E2E_PORT=22 \
 //   node scripts/e2e-wsl-full.mjs
 //
-// 覆盖全部 28 个工具，包括：连接/命令/长任务/命令批次、SFTP 列表/stat/读日志、
-// 同步与后台传输、目录批量预览/执行/重试/取消/丢弃、诊断与断连统计，
+// 验证工具发现（34 个工具），并覆盖连接/交互登录查询取消/命令/长任务/PTY 交互式 Shell/命令批次、
+// SFTP 列表/stat/读日志、同步与后台传输、目录批量预览/执行/重试/取消/丢弃、诊断与断连统计，
 // 以及 known_hosts 拒连、输入校验和 UTF-8 字节游标。
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -36,6 +36,7 @@ async function withClient(envOverrides, body) {
     command: process.execPath,
     args: [ENTRY],
     env: envOf({
+      SSH_MCP_TOOLSET: 'full',
       SSH_MCP_KNOWN_HOSTS: KNOWN_HOSTS,
       SSH_MCP_LOG_LEVEL: 'silent',
       SSH_MCP_TRANSFER_RATE_LIMIT_BPS: String(RATE_LIMIT_BPS),
@@ -135,11 +136,19 @@ async function main() {
       assert.match(client.getInstructions() ?? '', /ssh_exec_start/);
       const listedTools = await client.listTools();
       const toolNames = listedTools.tools.map((tool) => tool.name);
-      assert.equal(toolNames.length, 28, `工具数量应为 28，实际 ${toolNames.length}`);
+      assert.equal(toolNames.length, 34, `工具数量应为 34，实际 ${toolNames.length}`);
+      for (const required of ['ssh_shell_open', 'ssh_shell_send', 'ssh_shell_read', 'ssh_shell_close', 'ssh_connect_status', 'ssh_connect_cancel']) {
+        assert.ok(toolNames.includes(required), `缺少工具 ${required}`);
+      }
       assert.ok(listedTools.tools.every((tool) => typeof tool.title === 'string' && tool.title.length > 0),
         '每个工具都应有标题');
       assert.ok(listedTools.tools.every((tool) => tool.description && tool.description.length > 20));
-      check('服务器初始化、instructions、28 个工具与标题');
+      check('服务器初始化、instructions、34 个工具与标题');
+
+      const missingRequest = { requestId: 'req_' + '0'.repeat(32) };
+      expectError(await call('ssh_connect_status', missingRequest), '未知交互请求查询', 'CONNECT_REQUEST_NOT_FOUND');
+      expectError(await call('ssh_connect_cancel', missingRequest), '未知交互请求取消', 'CONNECT_REQUEST_NOT_FOUND');
+      check('交互式连接状态查询与取消工具');
 
       // ---- 连接与校验 ----
       const connected = ok(await call('ssh_connect', {
@@ -241,6 +250,54 @@ async function main() {
       assert.ok(['channel_closed', 'completed', 'cancel_requested'].includes(cancelledTask.state));
       assert.match(String(cancelledTask.note ?? ''), /未确认|无法确认|关闭/);
       check('长任务：增量轮询、UTF-8 输出、取消与终态');
+
+      // ---- PTY 交互式 Shell ----
+      const ptyOpened = ok(await call('ssh_shell_open', {
+        connectionId,
+        cols: 120,
+        rows: 40,
+        stripAnsi: true,
+        quietMs: 300,
+        timeoutMs: 5_000,
+      }), 'ssh_shell_open');
+      const shellId = ptyOpened.shellId;
+      assert.equal(ptyOpened.state, 'running');
+      assert.ok(Number(ptyOpened.nextOffset) >= 0);
+
+      const ptyFirst = ok(await call('ssh_shell_send', {
+        shellId,
+        input: 'E2E_PTY_VAL=ok34; printf "__PTY_SUM=%s__\\n" "$((19+15))"',
+        waitForRegex: '__PTY_SUM=34__',
+        timeoutMs: 5_000,
+        outputFormat: 'structured',
+      }), 'ssh_shell_send first');
+      assert.equal(ptyFirst.matched, true);
+      assert.match(ptyFirst.output, /__PTY_SUM=34__/);
+
+      const ptySecond = ok(await call('ssh_shell_send', {
+        shellId,
+        input: 'printf "__PTY_VAR=%s__\\n" "$E2E_PTY_VAL"',
+        waitForRegex: '__PTY_VAR=ok34__',
+        timeoutMs: 5_000,
+        outputFormat: 'structured',
+      }), 'ssh_shell_send second');
+      assert.equal(ptySecond.matched, true);
+      assert.match(ptySecond.output, /__PTY_VAR=ok34__/);
+
+      const ptyRead = ok(await call('ssh_shell_read', {
+        shellId,
+        afterOffset: Number(ptyOpened.nextOffset),
+        maxBytes: 65_536,
+        outputFormat: 'structured',
+      }), 'ssh_shell_read');
+      assert.match(ptyRead.output, /__PTY_SUM=34__/);
+      assert.match(ptyRead.output, /__PTY_VAR=ok34__/);
+      assert.equal(ptyRead.output.includes('\x1b['), false);
+
+      const ptyClosed = ok(await call('ssh_shell_close', { shellId }), 'ssh_shell_close');
+      assert.equal(ptyClosed.state, 'closed');
+      assert.equal(ptyClosed.channelCloseConfirmed, true);
+      check('PTY 交互式 Shell：打开/会话上下文发送/偏移读取/关闭释放');
 
       // ---- 命令批次 ----
       const commandBatch = ok(await call('ssh_exec_batch_start', {

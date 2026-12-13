@@ -15,6 +15,8 @@ export interface TransferProgress {
   phase: TransferPhase;
   bytesTransferred: number;
   measureBytes?: () => number;
+  /** 单遍传输计算出的预期 SHA-256（供批次 unknown 核验使用，不直接暴露到旧状态 Schema）。 */
+  computedSha256?: string;
   totalBytes: number | null;
   bytesVerified: number;
   targetState: TargetState;
@@ -33,6 +35,9 @@ interface TransferJob {
   result?: TransferResult;
   error?: ReturnType<typeof toToolError>;
   completion: Promise<TransferResult>;
+  listeners: Set<() => void>;
+  lastNotifiedAt: number;
+  lastNotifiedBytes: number;
 }
 
 const RETAIN_MS = 60 * 60 * 1_000;
@@ -58,7 +63,7 @@ export class TransferManager {
     const release = this.slots.tryAcquire();
     if (!release) {
       throw new AppError('LIMIT_EXCEEDED', '并发传输数已达上限', {
-        hint: '用 sftp_transfer_list 查看任务，再等待或取消进行中的传输。',
+        hint: this.config.toolset === 'full' ? '用 sftp_transfer_list 查看传输。' : '用 job_inspect(action="list") 查看进行中的传输。',
       });
     }
     this.prune();
@@ -71,13 +76,46 @@ export class TransferManager {
       hint: '可调整 SSH_MCP_TRANSFER_TIMEOUT_MS。',
     })), this.config.transferTimeoutMs);
     timer.unref();
-    const progress: TransferProgress = {
+    const rawProgress: TransferProgress = {
       phase: 'preparing', bytesTransferred: 0, totalBytes: null, bytesVerified: 0,
       targetState: 'untouched', tempCleaned: true,
     };
-    const job: TransferJob = {
+    const listeners = new Set<() => void>();
+    const notify = (): void => {
+      for (const listener of [...listeners]) listener();
+    };
+    let job!: TransferJob;
+    // 用 Proxy 感知阶段变化与节流合并进度更新，驱动 job_inspect(waitMs) 无轮询唤醒。
+    const progress: TransferProgress = new Proxy(rawProgress, {
+      set(target, prop, value) {
+        const prev = (target as unknown as Record<PropertyKey, unknown>)[prop];
+        (target as unknown as Record<PropertyKey, unknown>)[prop] = value;
+        if (job) {
+          if (prop === 'phase' || prop === 'targetState' || prop === 'tempCleaned') {
+            if (prev !== value) {
+              job.lastNotifiedAt = Date.now();
+              notify();
+            }
+          } else if (prop === 'bytesTransferred' || prop === 'bytesVerified') {
+            const now = Date.now();
+            const currentBytes = prop === 'bytesVerified'
+              ? target.bytesVerified
+              : (target.measureBytes?.() || target.bytesTransferred);
+            if (currentBytes !== job.lastNotifiedBytes &&
+                (now - job.lastNotifiedAt >= 150 || Math.abs(currentBytes - job.lastNotifiedBytes) >= 65_536)) {
+              job.lastNotifiedAt = now;
+              job.lastNotifiedBytes = currentBytes;
+              notify();
+            }
+          }
+        }
+        return true;
+      },
+    });
+    job = {
       transferId, connectionId, direction, controller, progress, state: 'running',
       startedAt: new Date().toISOString(), endedAt: null,
+      listeners, lastNotifiedAt: Date.now(), lastNotifiedBytes: 0,
       completion: Promise.resolve().then(async () => {
         try {
           controller.signal.throwIfAborted();
@@ -97,6 +135,7 @@ export class TransferManager {
           progress.phase = 'done';
           job.endedAt = new Date().toISOString();
           release();
+          notify();
           const fields = {
             connection: connectionId,
             transferId, direction, state: job.state, bytesTransferred: progress.bytesTransferred,
@@ -118,9 +157,69 @@ export class TransferManager {
     return this.snapshot(this.get(transferId));
   }
 
-  list() {
+  /** 事件驱动长轮询：阶段切换、进度发生显著变化或进入终态时唤醒；取消只解除监听。 */
+  async waitForUpdate(transferId: string, waitMs: number, signal?: AbortSignal): Promise<void> {
+    const job = this.get(transferId);
+    if (waitMs <= 0 || job.endedAt !== null || signal?.aborted) return;
+    const baseBytes = job.progress.measureBytes?.() || job.progress.bytesTransferred;
+    const baseVerified = job.progress.bytesVerified;
+    const basePhase = job.progress.phase;
+    const baseState = job.state;
+    // 以本次长轮询进入时的当前进度作为基准，保证进入后出现新进度即可及时触发唤醒。
+    job.lastNotifiedBytes = baseBytes;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | undefined;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        job.listeners.delete(check);
+        signal?.removeEventListener('abort', done);
+        resolve();
+      };
+      const check = (): void => {
+        const curBytes = job.progress.measureBytes?.() || job.progress.bytesTransferred;
+        if (
+          job.endedAt !== null ||
+          job.state !== baseState ||
+          job.progress.phase !== basePhase ||
+          curBytes !== baseBytes ||
+          job.progress.bytesVerified !== baseVerified
+        ) {
+          done();
+        }
+      };
+      job.listeners.add(check);
+      signal?.addEventListener('abort', done, { once: true });
+      timer = setTimeout(done, waitMs);
+      timer.unref?.();
+      check();
+    });
+  }
+
+  list(activeOnly = false, connectionId?: string) {
     this.prune();
-    return [...this.jobs.values()].reverse().map((job) => this.snapshot(job, false));
+    return [...this.jobs.values()]
+      .filter((job) => {
+        if (activeOnly && job.endedAt !== null) return false;
+        if (connectionId !== undefined && job.connectionId !== connectionId) return false;
+        return true;
+      })
+      .reverse()
+      .map((job) => this.snapshot(job, false));
+  }
+
+  stats(): { activeTransfers: number; retainedTransfers: number; maxActiveTransfers: number } {
+    let activeTransfers = 0;
+    for (const job of this.jobs.values()) {
+      if (job.endedAt === null) activeTransfers += 1;
+    }
+    return {
+      activeTransfers,
+      retainedTransfers: this.jobs.size,
+      maxActiveTransfers: this.config.maxActiveTransfers,
+    };
   }
 
   /** Number of unfinished transfers on one connection (for ssh_disconnect). */
@@ -137,6 +236,7 @@ export class TransferManager {
     // 发布请求一旦发出，不能保证撤销。在这一步等待明确结果或传输时限。
     if (job.state === 'running' && !['publishing', 'cleaning'].includes(job.progress.phase)) {
       job.state = 'cancelling';
+      for (const listener of [...job.listeners]) listener();
       job.controller.abort(new AppError('TRANSFER_CANCELLED', '传输已被取消'));
     }
     return this.snapshot(job);
@@ -157,7 +257,7 @@ export class TransferManager {
   }
 
   private snapshot(job: TransferJob, includeResult = true) {
-    const { measureBytes, ...progress } = job.progress;
+    const { measureBytes, computedSha256: _computedSha256, ...progress } = job.progress;
     return {
       transferId: job.transferId, connectionId: job.connectionId, direction: job.direction,
       state: job.state, startedAt: job.startedAt, endedAt: job.endedAt, ...progress,

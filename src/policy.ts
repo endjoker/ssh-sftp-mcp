@@ -6,6 +6,7 @@
  */
 
 import net from 'node:net';
+import path from 'node:path';
 import { domainToASCII } from 'node:url';
 import { AppError } from './errors.js';
 
@@ -121,8 +122,61 @@ export function resolveTimeoutMs(raw: unknown, fallback: number, max: number, la
   }
   if (raw > max) {
     throw new AppError('LIMIT_EXCEEDED', `${label} 不能超过 ${max} 毫秒`, {
-      hint: '可调大 SSH_MCP_MAX_EXEC_TIMEOUT_MS，或改用 ssh_exec_start 长任务。',
+      hint: '请缩短请求的时限，或调大 SSH_MCP_MAX_EXEC_TIMEOUT_MS。',
     });
   }
   return raw;
+}
+
+function wildcardToRegExp(pattern: string): RegExp {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.');
+  return new RegExp(`^${escaped}$`, 'i');
+}
+
+/**
+ * 可选主机白名单校验：allowlist 为空时不拦截；非空时支持精确匹配和 * / ? 通配符。
+ */
+export function assertHostAllowed(normalizedHost: string, allowlist: readonly string[]): void {
+  if (allowlist.length === 0) return;
+  const candidate = normalizedHost.toLowerCase();
+  for (const rawPattern of allowlist) {
+    const pattern = rawPattern.trim().toLowerCase().replace(/^\[(.+)\]$/, '$1');
+    if (pattern === '') continue;
+    if (pattern === candidate || wildcardToRegExp(pattern).test(candidate)) return;
+  }
+  throw new AppError('POLICY_DENIED', `主机 ${normalizedHost} 不在 SSH_MCP_HOST_ALLOWLIST 允许范围内`, {
+    hint: '将目标主机加入 SSH_MCP_HOST_ALLOWLIST 或留空以关闭主机白名单。',
+  });
+}
+
+/**
+ * 可选远端 SFTP 路径白名单校验：
+ * - remoteRoots 为空时不拦截；
+ * - 启用时拒绝相对路径，按 POSIX 规范化消解 `..` 后检查目录边界。
+ */
+export function assertRemotePathAllowed(
+  remotePath: string,
+  remoteRoots: readonly string[],
+  style: 'posix' | 'windows' = 'posix',
+): void {
+  if (remoteRoots.length === 0) return;
+  if (!remotePath.startsWith('/')) {
+    throw new AppError('POLICY_DENIED', '启用 SSH_MCP_REMOTE_ROOTS 后必须传入远端绝对路径', {
+      hint: '请改用允许根目录下的绝对路径。',
+    });
+  }
+  const normalizedTarget = path.posix.normalize(remotePath);
+  const cmpTarget = style === 'windows' ? normalizedTarget.toLowerCase() : normalizedTarget;
+
+  for (const rawRoot of remoteRoots) {
+    const normalizedRoot = path.posix.normalize(rawRoot);
+    const cmpRoot = style === 'windows' ? normalizedRoot.toLowerCase() : normalizedRoot;
+    if (cmpRoot === '/') return;
+    const trimmedRoot = cmpRoot.endsWith('/') ? cmpRoot.slice(0, -1) : cmpRoot;
+    if (cmpTarget === trimmedRoot || cmpTarget.startsWith(`${trimmedRoot}/`)) return;
+  }
+
+  throw new AppError('POLICY_DENIED', `远端路径超出 SSH_MCP_REMOTE_ROOTS 允许范围：${normalizedTarget}`, {
+    hint: '仅允许访问配置在 SSH_MCP_REMOTE_ROOTS 下的路径。',
+  });
 }

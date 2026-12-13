@@ -13,7 +13,8 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import type { ServerChannel } from 'ssh2';
+import net from 'node:net';
+import type { Algorithms, AuthenticationType, ServerChannel } from 'ssh2';
 
 // ssh2 是 CJS 且未被 Node 的 ESM 静态分析完整识别（Server/utils 不是命名导出），
 // 这里用 createRequire 拿到完整模块并保留类型。
@@ -34,6 +35,10 @@ export interface TestSshServerOptions {
   /** 接受任意 publickey（用于测试 keyPath 认证）。 */
   username?: string;
   password?: string;
+  passwordEnabled?: boolean;
+  listenPort?: number;
+  onPasswordAttempt?: () => void;
+  onConnection?: () => void;
   /** 命令前缀，便于测试区分。 */
   floodBytes?: number;
   lineCount?: number;
@@ -41,6 +46,9 @@ export interface TestSshServerOptions {
   closeWithoutReply?: (filename: string) => boolean;
   denyUnlink?: (filename: string) => boolean;
   renameWithoutReply?: (filename: string) => boolean;
+  algorithms?: Algorithms;
+  allowTcpForwarding?: boolean | 'deny';
+  authMode?: 'default' | 'keyboard-interactive' | 'keyboard-interactive-otp' | 'keyboard-interactive-otp-lenient';
 }
 
 export interface TestSshServer {
@@ -115,6 +123,8 @@ function flagsToNodeFlags(flags: number): string {
 export function startTestSshServer(options: TestSshServerOptions = {}): Promise<TestSshServer> {
   const username = options.username ?? 'tester';
   const password = options.password ?? 'test-password';
+  const passwordEnabled = options.passwordEnabled ?? true;
+  const authMethods: AuthenticationType[] = passwordEnabled ? ['password', 'publickey'] : ['publickey'];
   const floodBytes = options.floodBytes ?? 2 * 1024 * 1024;
   const lineCount = options.lineCount ?? 300;
 
@@ -142,16 +152,47 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
     timers.clear();
   };
 
-  const server = new Server({ hostKeys: [privateKey] }, (client) => {
+  const server = new Server({
+    hostKeys: [privateKey],
+    ...(options.algorithms ? { algorithms: options.algorithms } : {}),
+  }, (client) => {
+    options.onConnection?.();
     // 忽略连接层错误，避免测试进程出现未捕获异常。
     client.on('error', () => undefined);
 
     client.on('authentication', (ctx) => {
-      if (ctx.username !== username) {
-        ctx.reject(['password', 'publickey']);
+      if (ctx.method === 'password') options.onPasswordAttempt?.();
+      if (
+        options.authMode === 'keyboard-interactive' ||
+        options.authMode === 'keyboard-interactive-otp' ||
+        options.authMode === 'keyboard-interactive-otp-lenient'
+      ) {
+        if (ctx.method !== 'keyboard-interactive') {
+          ctx.reject(['keyboard-interactive']);
+          return;
+        }
+        ctx.prompt([{ prompt: 'Password: ', echo: false }], (answers) => {
+          if (ctx.username !== username || answers[0] !== password) {
+            ctx.reject(['keyboard-interactive']);
+            return;
+          }
+          if (options.authMode === 'keyboard-interactive-otp' || options.authMode === 'keyboard-interactive-otp-lenient') {
+            ctx.prompt([{ prompt: 'Verification OTP code: ', echo: false }], (otpAnswers) => {
+              // lenient 模式故意接受空应答，验证客户端是否强制终止握手而非静默放行。
+              if (options.authMode === 'keyboard-interactive-otp-lenient' || otpAnswers[0] === '654321') ctx.accept();
+              else ctx.reject(['keyboard-interactive']);
+            });
+            return;
+          }
+          ctx.accept();
+        });
         return;
       }
-      if (ctx.method === 'password' && ctx.password === password) {
+      if (ctx.username !== username) {
+        ctx.reject(authMethods);
+        return;
+      }
+      if (passwordEnabled && ctx.method === 'password' && ctx.password === password) {
         ctx.accept();
         return;
       }
@@ -159,10 +200,39 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
         ctx.accept();
         return;
       }
-      ctx.reject(['password', 'publickey']);
+      ctx.reject(authMethods);
     });
 
     client.on('ready', () => {
+      if (options.allowTcpForwarding !== 'deny') {
+        client.on('tcpip', (accept, reject, info) => {
+          const outbound = net.createConnection({ host: info.destIP, port: info.destPort });
+          sockets.add(outbound);
+          let settled = false;
+          outbound.once('connect', () => {
+            if (settled) return;
+            settled = true;
+            const channel = accept();
+            channel.on('error', () => outbound.destroy());
+            outbound.on('error', () => channel.destroy());
+            channel.on('close', () => outbound.destroy());
+            outbound.on('close', () => {
+              sockets.delete(outbound);
+              channel.destroy();
+            });
+            channel.pipe(outbound);
+            outbound.pipe(channel);
+          });
+          outbound.once('error', () => {
+            sockets.delete(outbound);
+            if (!settled) {
+              settled = true;
+              reject();
+            }
+          });
+        });
+      }
+
       client.on('session', (accept) => {
         const session = accept();
 
@@ -224,6 +294,15 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
               stream.write('about-to-fail\n');
               finish(3);
               break;
+            case 'test:cat-stdin': {
+              const chunks: Buffer[] = [];
+              stream.on('data', (chunk: Buffer) => chunks.push(chunk));
+              stream.on('end', () => {
+                stream.write(Buffer.concat(chunks));
+                finish(0);
+              });
+              break;
+            }
             case 'test:flood': {
               const chunk = Buffer.alloc(64 * 1024, 0x61);
               let written = 0;
@@ -264,6 +343,66 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           }
         });
 
+        session.on('pty', (acceptPty) => {
+          acceptPty?.();
+        });
+
+        session.on('shell', (acceptShell) => {
+          const stream: ServerChannel = acceptShell();
+          let stage: 'menu' | 'secpass' | 'shell' = 'menu';
+          let lineBuf = '';
+          let closed = false;
+          stream.on('close', () => { closed = true; });
+          const emitPrompt = () => {
+            if (closed) return;
+            // 故意拆分 ANSI 颜色前缀与后续字节，验证跨 chunk 转义清洗
+            stream.write('\x1b[2J\x1b[H\x1b[3');
+            setTimeout(() => {
+              if (closed) return;
+              stream.write('2m=== iFORT Bastion Menu ===\x1b[0m\r\n1) prod-db-01\r\n2) app-web-02\r\nSelect host> ');
+            }, 10);
+          };
+          emitPrompt();
+
+          stream.on('data', (chunk: Buffer) => {
+            lineBuf += chunk.toString('utf8');
+            const lines = lineBuf.split(/\r\n|\r|\n/);
+            lineBuf = lines.pop() ?? '';
+            for (const raw of lines) {
+              const line = raw.trim();
+              if (stage === 'menu') {
+                if (line === '1') {
+                  stage = 'secpass';
+                  stream.write('\r\nSecondary Password: ');
+                } else {
+                  stream.write(`\r\nUnknown selection: ${line}\r\nSelect host> `);
+                }
+              } else if (stage === 'secpass') {
+                if (line === password) {
+                  stage = 'shell';
+                  stream.write('\r\n\x1b[36mConnected to prod-db-01\x1b[0m\r\nops@prod-db-01:~$ ');
+                } else {
+                  stream.write('\r\nAuth denied\r\nSecondary Password: ');
+                }
+              } else if (line === 'exit') {
+                stream.write('\r\nlogout\r\n');
+                stream.exit(0);
+                stream.end();
+              } else if (line === 'uname -a') {
+                stream.write('\r\nLinux prod-db-01 6.8.0\r\nops@prod-db-01:~$ ');
+              } else {
+                stream.write(`\r\necho:${line}\r\nops@prod-db-01:~$ `);
+              }
+            }
+          });
+          stream.on('end', () => {
+            if (!closed) {
+              stream.exit(0);
+              stream.end();
+            }
+          });
+        });
+
         session.on('sftp', (acceptSftp) => {
           const sftp = acceptSftp() as unknown as ServerSftp;
           const handles = new Map<number, Handle>();
@@ -291,10 +430,14 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
             return handles.get(buffer.readUInt32BE(0));
           };
 
+          const toFsPath = (target: string): string =>
+            process.platform === 'win32' && /^\/[A-Za-z]:\//.test(target) ? target.slice(1) : target;
+
           sftp.on('OPEN', (reqid: number, filename: string, flags: number) => {
             record('open');
             const nodeFlags = flagsToNodeFlags(flags);
-            fs.open(filename, nodeFlags, 0o600, (error, fd) => {
+            const fsPath = toFsPath(filename);
+            fs.open(fsPath, nodeFlags, 0o600, (error, fd) => {
               if (error) {
                 sftp.status(reqid, errorCode(error), errorMessage(error));
                 return;
@@ -367,7 +510,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
 
           sftp.on('STAT', (reqid: number, target: string) => {
             record('stat');
-            fs.stat(target, (error, stats) => {
+            fs.stat(toFsPath(target), (error, stats) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.attrs(reqid, toAttrs(stats));
             });
@@ -375,7 +518,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
 
           sftp.on('LSTAT', (reqid: number, target: string) => {
             record('lstat');
-            fs.lstat(target, (error, stats) => {
+            fs.lstat(toFsPath(target), (error, stats) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.attrs(reqid, toAttrs(stats));
             });
@@ -390,18 +533,27 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('REALPATH', (reqid: number, target: string) => {
-            sftp.name(reqid, [{ filename: target, longname: target, attrs: {} }]);
+            fs.realpath(toFsPath(target), (error, resolved) => {
+              if (error) {
+                sftp.status(reqid, errorCode(error), errorMessage(error));
+                return;
+              }
+              let normalized = resolved.replaceAll('\\', '/');
+              if (/^[A-Za-z]:\//.test(normalized)) normalized = `/${normalized}`;
+              sftp.name(reqid, [{ filename: normalized, longname: normalized, attrs: {} }]);
+            });
           });
 
           sftp.on('OPENDIR', (reqid: number, target: string) => {
             record('opendir');
-            fs.readdir(target, (error, names) => {
+            const fsDir = toFsPath(target);
+            fs.readdir(fsDir, (error, names) => {
               if (error) {
                 sftp.status(reqid, errorCode(error), errorMessage(error));
                 return;
               }
               const entries = names.map((name) => {
-                const full = `${target.replace(/\/$/, '')}/${name}`;
+                const full = `${fsDir.replace(/\/$/, '')}/${name}`;
                 let attrs: Record<string, unknown> = {};
                 try {
                   attrs = toAttrs(fs.lstatSync(full));
@@ -435,7 +587,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
               sftp.status(reqid, STATUS_CODE.PERMISSION_DENIED);
               return;
             }
-            fs.unlink(target, (error) => {
+            fs.unlink(toFsPath(target), (error) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.status(reqid, STATUS_CODE.OK);
             });
@@ -443,7 +595,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
 
           sftp.on('RENAME', (reqid: number, oldPath: string, newPath: string) => {
             record('rename');
-            fs.rename(oldPath, newPath, (error) => {
+            fs.rename(toFsPath(oldPath), toFsPath(newPath), (error) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else if (!options.renameWithoutReply?.(newPath)) sftp.status(reqid, STATUS_CODE.OK);
             });
@@ -451,21 +603,21 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
 
           sftp.on('MKDIR', (reqid: number, target: string) => {
             record('mkdir');
-            fs.mkdir(target, (error) => {
+            fs.mkdir(toFsPath(target), (error) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.status(reqid, STATUS_CODE.OK);
             });
           });
 
           sftp.on('RMDIR', (reqid: number, target: string) => {
-            fs.rmdir(target, (error) => {
+            fs.rmdir(toFsPath(target), (error) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.status(reqid, STATUS_CODE.OK);
             });
           });
 
           sftp.on('READLINK', (reqid: number, target: string) => {
-            fs.readlink(target, (error, resolved) => {
+            fs.readlink(toFsPath(target), (error, resolved) => {
               if (error) {
                 sftp.status(reqid, errorCode(error), errorMessage(error));
                 return;
@@ -475,7 +627,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
           });
 
           sftp.on('SYMLINK', (reqid: number, target: string, linkPath: string) => {
-            fs.symlink(target, linkPath, (error) => {
+            fs.symlink(toFsPath(target), toFsPath(linkPath), (error) => {
               if (error) sftp.status(reqid, errorCode(error), errorMessage(error));
               else sftp.status(reqid, STATUS_CODE.OK);
             });
@@ -492,7 +644,7 @@ export function startTestSshServer(options: TestSshServerOptions = {}): Promise<
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(options.listenPort ?? 0, '127.0.0.1', () => {
       const address = server.address();
       if (address === null || typeof address === 'string') {
         reject(new Error('无法获取测试服务端端口'));
