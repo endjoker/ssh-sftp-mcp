@@ -120,7 +120,7 @@ test('ssh-config：顶层全局指令、首次匹配优先、token 展开、Matc
         'Port 2201',
         '',
         'Host prod-box',
-        '  HostName 100.88.137.84',
+        '  HostName 192.0.2.10',
         '  Port 2222',
         '  User ops',
         `  IdentityFile "${key1}"`,
@@ -145,7 +145,7 @@ test('ssh-config：顶层全局指令、首次匹配优先、token 展开、Matc
 
     const prod = resolveSshConfigAlias('prod-box', cfgPath);
     assert.ok(prod);
-    assert.equal(prod.hostName, '100.88.137.84');
+    assert.equal(prod.hostName, '192.0.2.10');
     // 顶层全局 Port 2201 遵循首次匹配优先（比后续 Host 块更早出现）
     assert.equal(prod.port, 2201);
     assert.equal(prod.user, 'ops');
