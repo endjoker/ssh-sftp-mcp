@@ -255,7 +255,7 @@ node dist/src/index.js --help
 ### 4.6 `ssh_shell` — PTY 交互式 Shell（堡垒机 / 交互 CLI）
 
 - **权限注解**：`readOnlyHint: false`，`destructiveHint: true`
-- **说明**：适用于 iFORT 堡垒机菜单、网络设备 CLI、需要保留当前目录/环境变量的多步会话。默认剥离 ANSI 控制序列并归一跨包 `\r\n`。只读查看缓冲请用 `job_inspect(action="status", jobId="sh_...")`。
+- **说明**：适用于堡垒机菜单、网络设备 CLI、需要保留当前目录/环境变量的多步会话。默认剥离 ANSI 控制序列并归一跨包 `\r\n`。只读查看缓冲请用 `job_inspect(action="status", jobId="sh_...")`。
 - **核心参数**：
 
 | 参数 | 类型 | 默认值 | 说明 |
@@ -357,7 +357,7 @@ node dist/src/index.js --help
 2. 循环调用 `job_inspect(action="status", jobId="t_...", stdoutAfterOffset=..., stderrAfterOffset=..., waitMs=15000)` 事件驱动长轮询，直到 `terminal=true` 且 `stdout.eof && stderr.eof`；
 3. 若返回中出现 `[WARNING: Earlier stdout is unavailable. ...]` 或 `dataLost: true`，说明输出超出环形缓冲或全局输出预算，请优先把远端输出重定向到日志文件再用 `sftp_read_text` 分片读取。
 
-### 场景 C：堡垒机菜单（如 iFORT）与交互式 CLI
+### 场景 C：堡垒机菜单，交互式 CLI
 1. `ssh_shell(action="open", connectionId="c_...", waitForRegex="请选择|menu|#|\\$")` 获取首屏菜单；
 2. `ssh_shell(action="send", shellId="sh_...", input="1", waitForRegex="\\$|#")` 选择目标机器；
 3. 完成后调用 `ssh_shell(action="close", shellId="sh_...")` 或 `job_cancel(jobId="sh_...")` 释放通道与 PTY 名额。
