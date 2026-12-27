@@ -27,6 +27,7 @@ import {
 } from './errors.js';
 import type { Logger } from './logger.js';
 import { RateLimitTransform } from './limiter.js';
+import { SharedOperations } from './shared-operation.js';
 import { abortable, cleanupWithin, type TransferAbort } from './transfer-abort.js';
 import type { TransferProgress } from './transfer-manager.js';
 import { assertRemotePathAllowed } from './policy.js';
@@ -85,6 +86,7 @@ export interface ReadTextResult {
   nextOffset: number;
   fileSize: number;
   snapshotSize: number | null;
+  nextAnchor?: string;
   eof: boolean;
   truncated: boolean;
   mtime: string | null;
@@ -183,15 +185,10 @@ function mapSftpError(error: unknown, action: string, remotePath: string): AppEr
   return new AppError('TRANSFER_FAILED', `${action}：SFTP 操作失败`, { cause: error });
 }
 
-function encodeCursor(
-  snapshotId: string,
-  connectionId: string,
-  remotePath: string,
-  style: 'posix' | 'windows',
-  offset: number,
-): string {
+function encodeCursor(snapshot: DirSnapshot, offset: number): string {
+  const { id, connectionId, remotePath, style, expiresAt } = snapshot;
   return Buffer.from(
-    JSON.stringify({ s: snapshotId, c: connectionId, p: remotePath, st: style, o: offset }),
+    JSON.stringify({ s: id, c: connectionId, p: remotePath, st: style, o: offset, e: expiresAt }),
     'utf8',
   ).toString('base64url');
 }
@@ -201,29 +198,31 @@ function decodeCursor(
   connectionId: string,
   remotePath: string,
   style: 'posix' | 'windows',
-): { snapshotId: string; offset: number } {
+): { snapshotId: string; offset: number; expiresAt?: number } {
   let parsed: unknown;
   try {
     parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
   } catch {
     throw new AppError('INVALID_ARGUMENT', 'cursor 无效');
   }
-  const record = parsed as { s?: unknown; c?: unknown; p?: unknown; st?: unknown; o?: unknown };
+  const record = parsed as { s?: unknown; c?: unknown; p?: unknown; st?: unknown; o?: unknown; e?: unknown };
   if (
+    !record || typeof record !== 'object' ||
     typeof record.s !== 'string' ||
     record.s === '' ||
     record.c !== connectionId ||
     record.p !== remotePath ||
     record.st !== style ||
     typeof record.o !== 'number' ||
-    !Number.isInteger(record.o) ||
+    !Number.isSafeInteger(record.o) ||
     record.o < 0
   ) {
     throw new AppError('INVALID_ARGUMENT', 'cursor 与本次请求的连接、目录路径或路径风格不匹配', {
       hint: '游标仅在当前进程内针对同一连接与目录快照有效；请省略 cursor 或传 refresh=true 重新获取第一页。',
     });
   }
-  return { snapshotId: record.s, offset: record.o };
+  // The cursor timestamp is diagnostic only. Only a live server-side snapshot can serve a page.
+  return { snapshotId: record.s, offset: record.o, ...(typeof record.e === 'number' ? { expiresAt: record.e } : {}) };
 }
 
 function sftpStat(sftp: SFTPWrapper, remotePath: string): Promise<Stats> {
@@ -496,6 +495,23 @@ export function utf8CompletePrefixLength(buffer: Buffer): number {
   return index;
 }
 
+// Hash only bytes returned to the caller. Checking them on the next request
+// detects many same-size log rotations without an extra SFTP round trip.
+function logAnchor(offset: number, content: Buffer): string {
+  const suffix = content.subarray(-64);
+  return [offset, suffix.length, crypto.createHash('sha256').update(suffix).digest('base64url')].join('.');
+}
+
+function logOverlap(mode: 'tail' | 'range', offset: number, expected?: string): number {
+  if (expected === undefined) return 0;
+  const match = /^(\d{1,16})\.([1-9]\d?)\.[A-Za-z0-9_-]{43}$/.exec(expected);
+  const length = Number(match?.[2]);
+  if (!match || mode !== 'range' || Number(match[1]) !== offset || length > 64 || length > offset) {
+    throw new AppError('INVALID_ARGUMENT', 'Pass nextAnchor with its matching nextOffset in range mode');
+  }
+  return length;
+}
+
 /** Advance only when a complete, valid character straddles the requested start. */
 function firstUtf8Boundary(buffer: Buffer, start: number): number {
   for (let first = start - 1; first >= Math.max(0, start - 3); first -= 1) {
@@ -565,82 +581,111 @@ function hashingTransform(hasher: crypto.Hash): Transform {
 }
 
 /**
- * 远端读取流：显式 open + 定长 read 循环，而不是 ssh2 的 createReadStream。
- *
- * 原因：在真实 OpenSSH + 高延迟链路上，ssh2 的 ReadStream 实测只有约 50 KB/s
- * （64 KiB 一次要 ~1s），而同样的显式 read 循环能到 ~0.4 MiB/s，相差 8 倍。
- * 这里按 256 KiB 分块、严格单请求在途，兼顾吞吐与内存。
+ * An ordered read-ahead window for downloads and read-back verification.
+ * Pending and out-of-order blocks share the same limit. A slow first block or
+ * a paused consumer cannot cause the rest of the file to accumulate in RAM.
  */
-function createRemoteReadStream(sftp: SFTPWrapper, remotePath: string, start = 0, end = Infinity): Readable {
+export function createRemoteReadStream(
+  sftp: SFTPWrapper,
+  remotePath: string,
+  { start = 0, size = null, prefixOnly = false }: { start?: number; size?: number | null; prefixOnly?: boolean } = {},
+): Readable {
   const chunkSize = 256 * 1024;
+  const windowSize = size === null ? 1 : 8;
+  const queue: Array<{ data?: Buffer; eof?: boolean }> = [];
   let handle: Buffer | undefined;
-  let position = start;
+  let next = start;
   let opening = false;
-  let reading = false;
+  let demand = false;
   let finished = false;
 
-  return new Readable({
+  const stream = new Readable({
     highWaterMark: chunkSize,
-    read(this: Readable, size: number): void {
-      if (finished || reading) return;
-      const want = Math.min(end - position, chunkSize, Math.max(64 * 1024, size || chunkSize));
-      if (want <= 0) { finished = true; this.push(null); return; }
-      const stream = this;
-
-      const doRead = (): void => {
-        if (finished || handle === undefined) return;
-        reading = true;
-        const buffer = Buffer.allocUnsafe(want);
-        sftp.read(handle, buffer, 0, want, position, (error, bytesRead) => {
-          reading = false;
-          if (finished) return;
-          if (error) {
-            stream.destroy(error);
-            return;
-          }
-          if (!bytesRead) {
-            finished = true;
-            stream.push(null);
-            return;
-          }
-          position += bytesRead;
-          stream.push(buffer.subarray(0, bytesRead));
-        });
-      };
-
-      if (handle !== undefined) {
-        doRead();
-        return;
-      }
-      if (opening) return;
+    read() {
+      demand = true;
+      if (handle) return pump();
+      if (opening || finished) return;
       opening = true;
       sftp.open(remotePath, 'r', (error, opened) => {
         opening = false;
         if (finished) {
-          if (!error && opened) sftp.close(opened, () => undefined);
+          if (!error && opened) void closeRemoteHandle(sftp, opened, 2_000);
           return;
         }
-        if (error) {
-          stream.destroy(error);
-          return;
-        }
+        if (error) return void stream.destroy(error);
         handle = opened;
-        doRead();
+        pump();
       });
     },
-    destroy(this: Readable, error: Error | null, callback: (error?: Error | null) => void): void {
+    destroy(error, callback) {
       finished = true;
-      const current = handle;
+      queue.length = 0;
+      if (!handle) return callback(error);
+      const closing = closeRemoteHandle(sftp, handle, 2_000);
       handle = undefined;
-      if (current !== undefined && !error) sftp.close(current, (closeError) => callback(closeError));
-      else {
-        if (current !== undefined) sftp.close(current, () => undefined);
-        callback(error);
-      }
+      if (error) return callback(error);
+      void closing.then(result => callback(result === 'closed' ? null
+        : new AppError('TRANSFER_FAILED', '关闭远端读句柄失败或超时')));
     },
   });
-}
 
+  async function readBlock(offset: number, length: number, probe: boolean) {
+    const buffer = Buffer.allocUnsafe(length);
+    let filled = 0;
+    while (filled < length && !finished) {
+      const n = await new Promise<number>((resolve, reject) => {
+        sftp.read(handle!, buffer, filled, length - filled, offset + filled, (error, count) => {
+          if (error) reject(error);
+          else resolve(count);
+        });
+      });
+      if (!n) break;
+      if (probe || n < 0 || n > length - filled) {
+        throw new AppError('TRANSFER_FAILED', '文件大小在传输期间发生变化或远端读取长度异常');
+      }
+      filled += n;
+    }
+    if (!finished && size !== null && !probe && filled !== length) {
+      throw new AppError('TRANSFER_FAILED', '文件大小在传输期间发生变化');
+    }
+    return { data: buffer.subarray(0, filled), eof: filled < length };
+  }
+
+  function pump(): void {
+    if (finished || !demand) return;
+    while (queue[0]?.data !== undefined && demand) {
+      const block = queue.shift()!;
+      if (block.data!.length && !stream.push(block.data!)) demand = false;
+      if (block.eof) {
+        finished = true;
+        stream.push(null);
+        return;
+      }
+    }
+    while (demand && !finished && queue.length < windowSize) {
+      const probe = size !== null && next >= size;
+      if (probe && queue.length) break;
+      if (probe && prefixOnly) {
+        finished = true;
+        stream.push(null);
+        return;
+      }
+      // One EOF probe detects growth. Never read past a resume prefix.
+      const amount = probe ? 1 : size === null ? chunkSize : Math.min(chunkSize, size - next);
+      const block: (typeof queue)[number] = {};
+      queue.push(block);
+      const offset = next;
+      next += amount;
+      void readBlock(offset, amount, probe).then(result => {
+        if (finished) return;
+        Object.assign(block, result);
+        pump();
+      }).catch(error => stream.destroy(error));
+      if (probe) break;
+    }
+  }
+  return stream;
+}
 function remoteTempPath(remotePath: string): string {
   const base = path.posix.basename(remotePath);
   if (base === '' || base === '/' || base === '.' || base === '..') {
@@ -921,12 +966,15 @@ export interface TransferParams {
   allowNonAtomicNoOverwrite?: boolean;
   sourceVersion?: SourceVersion;
   checkpoint?: TransferCheckpoint;
+  /** Batch parent checks must run on this file's isolated channel, before any write. */
+  prepareParents?: (sftp: SFTPWrapper, signal: AbortSignal) => Promise<void>;
   /** 可选发布前二次核验回调（复用当前传输 SFTP 通道），缩小核验与发布之间的竞态窗口。 */
   beforePublishCheck?: (sftp: SFTPWrapper, signal: AbortSignal) => Promise<void>;
 }
 
 export class SftpService {
   private readonly dirCache = new Map<string, DirSnapshot>();
+  private readonly directoryScans = new SharedOperations<{ entries: RemoteEntry[]; snapshot?: DirSnapshot | null }>();
   private dirCacheBytes = 0;
   private dirCacheEntries = 0;
 
@@ -943,6 +991,8 @@ export class SftpService {
   }
 
   invalidateDirCache(connectionId?: string): void {
+    this.directoryScans.cancel(new AppError('CONNECTION_LOST', 'Directory scan invalidated'),
+      connectionId === undefined ? '' : connectionId + '\0');
     for (const [id, snap] of this.dirCache) {
       if (connectionId === undefined || snap.connectionId === connectionId) {
         this.dirCache.delete(id);
@@ -979,17 +1029,11 @@ export class SftpService {
     remotePath: string,
     style: 'posix' | 'windows',
     entries: RemoteEntry[],
-  ): string | null {
+  ): DirSnapshot | null {
     this.pruneDirCache();
     const estimatedBytes = estimateEntriesBytes(entries);
-    // 替换同一连接同目录的旧快照
-    for (const [oldId, existing] of this.dirCache) {
-      if (existing.connectionId === connectionId && existing.remotePath === remotePath && existing.style === style) {
-        this.dirCache.delete(oldId);
-        this.dirCacheBytes = Math.max(0, this.dirCacheBytes - existing.estimatedBytes);
-        this.dirCacheEntries = Math.max(0, this.dirCacheEntries - existing.entries.length);
-      }
-    }
+    // A new reader must not invalidate an existing cursor. Each generation
+    // remains addressable until expiry, disconnect or actual budget pressure.
     if (estimatedBytes > this.config.dirCacheMaxBytes || entries.length > this.config.dirCacheMaxEntries) {
       // 超出单快照缓存上限时不写入缓存并返回 null；调用方在需要分页时将直接返回 LIMIT_EXCEEDED（绝不返回悬空 snapshotId）。
       return null;
@@ -1020,7 +1064,7 @@ export class SftpService {
     this.dirCache.set(id, snap);
     this.dirCacheBytes += estimatedBytes;
     this.dirCacheEntries += entries.length;
-    return id;
+    return snap;
   }
 
   private async withTimeout<T>(
@@ -1084,16 +1128,22 @@ export class SftpService {
     const target = assertRemotePath(remotePath, effectiveStyle);
     assertRemotePathAllowed(target, this.config.remoteRoots, effectiveStyle);
     const size = Math.max(1, Math.min(500, Math.floor(pageSize)));
+    if (requestSignal?.aborted) throw new AppError('TRANSFER_CANCELLED', 'sftp_list was cancelled');
     this.pruneDirCache();
 
     if (cursor && !refresh) {
-      const { snapshotId, offset } = decodeCursor(cursor, connectionId, target, effectiveStyle);
+      const { snapshotId, offset, expiresAt } = decodeCursor(cursor, connectionId, target, effectiveStyle);
       const entry = typeof this.manager.get === 'function' ? this.manager.get(connectionId) : undefined;
       const snapshot = this.dirCache.get(snapshotId);
       if (!snapshot || snapshot.expiresAt <= Date.now()) {
-        throw new AppError('INVALID_ARGUMENT', '目录分页快照已过期或已被缓存淘汰，请重新获取第一页', {
+        const expired = (snapshot?.expiresAt ?? expiresAt ?? Infinity) <= Date.now();
+        throw new AppError('INVALID_ARGUMENT', expired ? '目录分页快照已过期' : '目录分页快照已被缓存回收', {
           hint: '省略 cursor 或传入 refresh=true 重新扫描目录。',
         });
+      }
+      if (snapshot.connectionId !== connectionId || snapshot.remotePath !== target ||
+          snapshot.style !== effectiveStyle || offset > snapshot.entries.length) {
+        throw new AppError('INVALID_ARGUMENT', '目录游标与缓存的连接、路径、风格或范围不匹配');
       }
       if (this.config.remoteRoots.length > 0) {
         await this.withTimeout(connectionId, this.config.execTimeoutMs, 'sftp_list', requestSignal, async (sftp, signal) => {
@@ -1102,6 +1152,13 @@ export class SftpService {
       } else if (entry && typeof this.manager.touch === 'function') {
         this.manager.touch(entry);
       }
+      if (this.dirCache.get(snapshotId) !== snapshot || snapshot.expiresAt <= Date.now()) {
+        throw new AppError('INVALID_ARGUMENT', snapshot.expiresAt <= Date.now()
+          ? '目录分页快照已过期，请重新获取第一页' : '目录分页快照已被缓存回收，请重新获取第一页');
+      }
+      // Refresh LRU order without extending the snapshot's absolute TTL.
+      this.dirCache.delete(snapshotId);
+      this.dirCache.set(snapshotId, snapshot);
       const entries = snapshot.entries.slice(offset, offset + size);
       const nextOffset = offset + entries.length;
       return {
@@ -1109,13 +1166,38 @@ export class SftpService {
         entries,
         pageSize: size,
         nextCursor: nextOffset < snapshot.entries.length
-          ? encodeCursor(snapshot.id, connectionId, target, effectiveStyle, nextOffset)
+          ? encodeCursor(snapshot, nextOffset)
           : null,
         totalEntries: snapshot.entries.length,
         truncated: false,
       };
     }
 
+    const key = connectionId + '\0' + effectiveStyle + '\0' + target + (refresh ? '\0' + crypto.randomUUID() : '');
+    const { value: scan } = await this.directoryScans.run(key, async signal => ({
+      entries: await this.scanDirectory(connectionId, target, effectiveStyle, signal),
+    }), requestSignal);
+    const entries = scan.entries.slice(0, size);
+    let nextCursor: string | null = null;
+    if (entries.length < scan.entries.length) {
+      if (scan.snapshot === undefined) {
+        scan.snapshot = this.storeDirSnapshot(connectionId, target, effectiveStyle, scan.entries);
+      }
+      if (scan.snapshot === null) {
+        throw new AppError(
+          'LIMIT_EXCEEDED',
+          `目录分页快照占用超过 SSH_MCP_DIR_CACHE_MAX_BYTES（${this.config.dirCacheMaxBytes} 字节），无法建立一致分页快照`,
+          { hint: '可调大 SSH_MCP_DIR_CACHE_MAX_BYTES、增大 pageSize 以单页读取，或改列更具体的子目录。' },
+        );
+      }
+      nextCursor = encodeCursor(scan.snapshot, entries.length);
+    }
+    return { remotePath: target, entries, pageSize: size, nextCursor, totalEntries: scan.entries.length, truncated: false };
+  }
+
+  private scanDirectory(
+    connectionId: string, target: string, effectiveStyle: 'posix' | 'windows', requestSignal: AbortSignal,
+  ): Promise<RemoteEntry[]> {
     const maxEntries = this.config.dirCacheMaxEntries;
     return this.withTimeout(connectionId, this.config.execTimeoutMs, 'sftp_list', requestSignal, async (sftp, signal, deadlineAt, closeHandle) => {
       await assertRemoteRealPathAllowed(sftp, target, this.config.remoteRoots, effectiveStyle, signal);
@@ -1167,36 +1249,13 @@ export class SftpService {
       signal.throwIfAborted();
 
       all.sort((a, b) => (a.filename < b.filename ? -1 : a.filename > b.filename ? 1 : 0));
-      const allEntries: RemoteEntry[] = all.map((item) => ({
+      return all.map((item) => ({
         name: item.filename,
         type: entryTypeOf(item.attrs),
         size: item.attrs.size ?? 0,
         mtime: mtimeIso(item.attrs),
         mode: formatMode(item.attrs.mode ?? 0),
       }));
-      const snapshotId = this.storeDirSnapshot(connectionId, target, effectiveStyle, allEntries);
-      if (allEntries.length > size && snapshotId === null) {
-        // 禁止在缓存超限时静默降级为不稳定的 offset 重扫描分页，也不返回无法使用的 cursor。
-        throw new AppError(
-          'LIMIT_EXCEEDED',
-          `目录分页快照占用超过 SSH_MCP_DIR_CACHE_MAX_BYTES（${this.config.dirCacheMaxBytes} 字节），无法建立一致分页快照`,
-          {
-            hint: '可调大 SSH_MCP_DIR_CACHE_MAX_BYTES、增大 pageSize 以单页读取，或改列更具体的子目录。',
-          },
-        );
-      }
-      const entries = allEntries.slice(0, size);
-      const nextOffset = entries.length;
-      return {
-        remotePath: target,
-        entries,
-        pageSize: size,
-        nextCursor: nextOffset < allEntries.length && snapshotId !== null
-          ? encodeCursor(snapshotId, connectionId, target, effectiveStyle, nextOffset)
-          : null,
-        totalEntries: allEntries.length,
-        truncated: false,
-      };
     });
   }
 
@@ -1266,9 +1325,11 @@ export class SftpService {
       offset: number;
       length: number;
       expectedSize?: number;
+      expectedAnchor?: string;
     },
     requestSignal?: AbortSignal,
   ): Promise<ReadTextResult> {
+    const overlap = logOverlap(params.mode, params.offset, params.expectedAnchor);
     const target = assertRemotePath(params.remotePath, params.style);
     assertRemotePathAllowed(target, this.config.remoteRoots, params.style);
     try {
@@ -1294,7 +1355,7 @@ export class SftpService {
           const requestedStart = params.mode === 'tail'
             ? Math.max(0, fileSize - params.length)
             : Math.min(params.offset, fileSize);
-          const readStart = Math.max(0, requestedStart - 3);
+          const readStart = Math.max(0, requestedStart - Math.max(3, overlap));
           const readEnd = Math.min(requestedStart + params.length + 3, fileSize);
           const handle = await openSftpHandle(
             (cb) => sftp.open(target, 'r', cb),
@@ -1320,19 +1381,32 @@ export class SftpService {
           signal.throwIfAborted();
 
           const offsetInBuffer = Math.min(requestedStart - readStart, raw.length);
+          if (overlap && (requestedStart !== params.offset || offsetInBuffer !== requestedStart - readStart ||
+            logAnchor(params.offset, raw.subarray(offsetInBuffer - overlap, offsetInBuffer)) !== params.expectedAnchor)) {
+            throw new AppError('SOURCE_CHANGED', 'Log content before the continuation offset changed', {
+              hint: 'Take a new tail snapshot before joining more output.',
+            });
+          }
           const start = firstUtf8Boundary(raw, offsetInBuffer);
           const body = raw.subarray(start);
           const available = Math.min(params.length, body.length);
           const atEof = readStart + start + available >= fileSize || raw.length < readEnd - readStart;
           let completeBytes = atEof && available === body.length
             ? available : utf8CompletePrefixLength(body.subarray(0, available));
-          // The tool's minimum window fits any character. Allow a short internal window to advance too.
           if (completeBytes === 0 && body.length > 0) {
-            completeBytes = utf8CompletePrefixLength(body) || body.length;
+            const width = utf8SequenceLength(body[0]!);
+            if (width > available && width <= body.length && isUtf8(body.subarray(0, width))) {
+              throw new AppError('INVALID_ARGUMENT', 'length is too small for the next UTF-8 character', {
+                hint: 'Retry at the same offset with length >= 4.',
+              });
+            }
+            completeBytes = available;
           }
           const content = body.subarray(0, completeBytes).toString('utf8');
           const startOffset = Math.max(requestedStart, readStart + start);
           const nextOffset = startOffset + completeBytes;
+          const nextAnchor = completeBytes > 0 ? logAnchor(nextOffset, body.subarray(0, completeBytes))
+            : nextOffset === params.offset ? params.expectedAnchor : undefined;
           const moreBytes = raw.length > offsetInBuffer && nextOffset < fileSize;
           return {
             remotePath: target,
@@ -1343,6 +1417,7 @@ export class SftpService {
             nextOffset,
             fileSize,
             snapshotSize: params.mode === 'tail' ? fileSize : null,
+            ...(nextAnchor ? { nextAnchor } : {}),
             eof: !moreBytes,
             truncated: moreBytes,
             mtime,
@@ -1382,16 +1457,19 @@ export class SftpService {
     if (exclusive && params.overwrite) {
       throw new AppError('INVALID_ARGUMENT', 'allowNonAtomicNoOverwrite 与 overwrite=true 不能同时启用');
     }
-    if (upload) {
-      const stats = assertLocalSourceFile(localPath);
-      progress.totalBytes = stats.size;
-      if (params.sourceVersion) assertSourceVersion(params.sourceVersion, localSourceVersion(stats));
-    } else {
-      assertLocalParentDirectory(localPath);
-      assertOverwritableTarget(localPath, params.overwrite);
-    }
+    const checkLocal = () => {
+      if (upload) {
+        const stats = assertLocalSourceFile(localPath);
+        progress.totalBytes = stats.size;
+        if (params.sourceVersion) assertSourceVersion(params.sourceVersion, localSourceVersion(stats));
+      } else {
+        assertLocalParentDirectory(localPath);
+        assertOverwritableTarget(localPath, params.overwrite);
+      }
+    };
+    if (!params.prepareParents) checkLocal();
 
-    const { sftp, close } = await this.manager.openTransferSftp(params.connectionId, signal);
+    const { sftp, close } = await this.manager.openTransferSftp(params.connectionId, signal, !!params.prepareParents);
     const onClose = () => abort(new AppError('CONNECTION_LOST', 'SFTP 传输通道已关闭'));
     sftp.once('close', onClose);
     sftp.on('error', onClose);
@@ -1406,6 +1484,12 @@ export class SftpService {
     let sha256 = '';
     let cleanupPending = cleanupOnly !== undefined;
     try {
+      if (params.prepareParents) {
+        await params.prepareParents(sftp, signal);
+        signal.throwIfAborted();
+        assertLocalPathAllowed(localPath, this.config.localRoots);
+        checkLocal();
+      }
       await assertRemoteRealPathAllowed(sftp, remotePath, this.config.remoteRoots, params.remotePathStyle, signal);
       if (cleanupOnly) {
         if (upload) {
@@ -1465,7 +1549,7 @@ export class SftpService {
         if (!partialStats.isFile() || partialStats.size !== previous.bytes || previous.bytes > (progress.totalBytes ?? 0)) {
           throw new AppError('TRANSFER_FAILED', 'Partial file size or type changed. Retry with restart=true.');
         }
-        const partialStream = upload ? createRemoteReadStream(sftp, previous.path, 0, previous.bytes)
+        const partialStream = upload ? createRemoteReadStream(sftp, previous.path, { size: previous.bytes, prefixOnly: true })
           : fs.createReadStream(previous.path, { end: previous.bytes - 1 });
         const partialHash = crypto.createHash('sha256');
         await readIntoHash(partialStream, partialHash, signal);
@@ -1497,7 +1581,8 @@ export class SftpService {
       if (this.config.transferRateLimitBps > 0) transforms.push(new RateLimitTransform(this.config.transferRateLimitBps));
       transforms.push(progressTransform);
       progress.phase = 'transferring';
-      const source = upload ? fs.createReadStream(localPath, { start: startAt }) : createRemoteReadStream(sftp, remotePath, startAt);
+      const source = upload ? fs.createReadStream(localPath, { start: startAt })
+        : createRemoteReadStream(sftp, remotePath, { start: startAt, size: progress.totalBytes });
       // ssh2 1.17.0 对每个成功的 SFTP WRITE 累加 bytesWritten，类型声明未暴露该属性。
       const destination = upload
         ? sftp.createWriteStream(tempPath ?? remotePath, { flags: startAt ? 'r+' : 'wx', start: startAt, mode: 0o600 }) as unknown as Writable & { bytesWritten: number }
@@ -1545,7 +1630,7 @@ export class SftpService {
       if (params.verifyAfterWrite) {
         progress.phase = 'verifying';
         const verificationSource = upload
-          ? createRemoteReadStream(sftp, tempPath ?? remotePath)
+          ? createRemoteReadStream(sftp, tempPath ?? remotePath, { size: progress.bytesTransferred })
           : fs.createReadStream(tempPath!);
         const remoteHash = crypto.createHash('sha256');
         const sink = new Writable({

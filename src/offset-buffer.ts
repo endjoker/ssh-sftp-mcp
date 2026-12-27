@@ -5,15 +5,6 @@
  * 被回收的旧输出会体现在 droppedBeforeOffset，调用方据此判断是否发生截断。
  */
 
-export interface OffsetChunk {
-  /** 本片段在流中的起始字节偏移。 */
-  start: number;
-  /** 本片段文本。 */
-  text: string;
-  /** 本片段字节数（UTF-8）。 */
-  bytes: number;
-}
-
 export interface BufferSlice {
   text: string;
   fromOffset: number;
@@ -38,145 +29,122 @@ export function formatDataLostWarning(
   return `[WARNING: Earlier ${streamLabel} is unavailable.\n${slice.droppedBytes} bytes were dropped.\nRetained range: ${slice.droppedBeforeOffset}..${endOffset}.]`;
 }
 
+/** A lazily grown byte ring. Absolute offsets never depend on SSH packet boundaries. */
 export class OffsetBuffer {
-  private readonly chunks: OffsetChunk[] = [];
+  private storage = Buffer.alloc(0);
+  private head = 0;
   private totalBytes = 0;
   private retainedBytes = 0;
 
   constructor(private readonly maxBytes: number) {}
 
-  /** 累计写入的总字节数（含已回收部分）。 */
-  get endOffset(): number {
-    return this.totalBytes;
+  get endOffset(): number { return this.totalBytes; }
+  get startOffset(): number { return this.totalBytes - this.retainedBytes; }
+  get retainedSize(): number { return this.retainedBytes; }
+
+  private copyRange(dest: Buffer, start: number, length: number): void {
+    if (length === 0) return;
+    const pos = (this.head + start) % this.storage.length;
+    const first = Math.min(length, this.storage.length - pos);
+    this.storage.copy(dest, 0, pos, pos + first);
+    if (first < length) this.storage.copy(dest, first, 0, length - first);
   }
 
-  /** 当前仍可读取的最早偏移。 */
-  get startOffset(): number {
-    return this.totalBytes - this.retainedBytes;
+  private resize(capacity: number): void {
+    // Avoid pinning a large shared pool after the output budget evicts most of a stream.
+    const next = Buffer.allocUnsafeSlow(capacity);
+    this.copyRange(next, 0, this.retainedBytes);
+    this.storage = next;
+    this.head = 0;
+  }
+
+  private continuation(relative: number): boolean {
+    return (this.storage[(this.head + relative) % this.storage.length]! & 0xc0) === 0x80;
+  }
+
+  private discard(bytes: number): number {
+    let cut = Math.min(bytes, this.retainedBytes);
+    while (cut < this.retainedBytes && this.continuation(cut)) cut++;
+    this.head = cut === this.retainedBytes ? 0 : (this.head + cut) % this.storage.length;
+    this.retainedBytes -= cut;
+    return cut;
   }
 
   push(text: string): void {
-    if (text === '') return;
+    if (!text) return;
     const bytes = Buffer.byteLength(text, 'utf8');
     this.totalBytes += bytes;
-
+    if (this.maxBytes <= 0) return;
     if (bytes >= this.maxBytes) {
-      // A single stream event may exceed the entire retention budget. Keep
-      // only the largest UTF-8-safe suffix that fits the configured cap.
-      const buffer = Buffer.from(text, 'utf8');
-      let start = Math.max(0, buffer.length - this.maxBytes);
-      while (start < buffer.length && (buffer[start]! & 0xc0) === 0x80) start += 1;
-      const retained = buffer.subarray(start).toString('utf8');
-      const retainedBytes = Buffer.byteLength(retained, 'utf8');
-      this.chunks.length = 0;
-      this.chunks.push({ start: this.totalBytes - retainedBytes, text: retained, bytes: retainedBytes });
-      this.retainedBytes = retainedBytes;
+      const input = Buffer.from(text, 'utf8');
+      let start = bytes - this.maxBytes;
+      while (start < bytes && (input[start]! & 0xc0) === 0x80) start++;
+      if (this.storage.length !== this.maxBytes) this.storage = Buffer.allocUnsafeSlow(this.maxBytes);
+      this.head = 0;
+      this.retainedBytes = input.copy(this.storage, 0, start);
       return;
     }
-
-    this.chunks.push({ start: this.totalBytes - bytes, text, bytes });
-    this.retainedBytes += bytes;
-    while (this.retainedBytes > this.maxBytes && this.chunks.length > 0) {
-      const dropped = this.chunks.shift();
-      if (!dropped) break;
-      this.retainedBytes -= dropped.bytes;
+    const excess = this.retainedBytes + bytes - this.maxBytes;
+    if (excess > 0) this.discard(excess);
+    const needed = this.retainedBytes + bytes;
+    if (this.storage.length < needed) {
+      this.resize(Math.min(this.maxBytes, Math.max(256, needed, this.storage.length * 2)));
     }
+    const tail = (this.head + this.retainedBytes) % this.storage.length;
+    const room = this.storage.length - tail;
+    if (bytes <= room) {
+      this.storage.write(text, tail, bytes, 'utf8');
+    } else {
+      // The physical wrap point can split a UTF-8 code point.
+      const input = Buffer.from(text, 'utf8');
+      input.copy(this.storage, tail, 0, room);
+      input.copy(this.storage, 0, room);
+    }
+    this.retainedBytes = needed;
   }
 
-  /** 当前仍保留在内存中的字节数。 */
-  get retainedSize(): number {
-    return this.retainedBytes;
-  }
-
-  /** 按全局缓冲预算主动淘汰最旧片段（必要时按 UTF-8 字符边界裁剪首块），返回实际释放字节数。 */
   evictOldest(bytesToFree: number): number {
     if (bytesToFree <= 0 || this.retainedBytes === 0) return 0;
-    let freed = 0;
-    while (freed < bytesToFree && this.chunks.length > 0) {
-      const head = this.chunks[0]!;
-      const remainingNeed = bytesToFree - freed;
-      if (head.bytes <= remainingNeed) {
-        this.chunks.shift();
-        this.retainedBytes -= head.bytes;
-        freed += head.bytes;
-        continue;
-      }
-      // 仅裁剪首块前部，按 UTF-8 字符边界向前跳过至少 remainingNeed 字节（避免切碎多字节字符）。
-      const buf = Buffer.from(head.text, 'utf8');
-      let cut = Math.min(remainingNeed, buf.length);
-      while (cut < buf.length && (buf[cut]! & 0xc0) === 0x80) cut += 1;
-      if (cut >= buf.length) {
-        this.chunks.shift();
-        this.retainedBytes -= head.bytes;
-        freed += head.bytes;
-        continue;
-      }
-      const keptText = buf.subarray(cut).toString('utf8');
-      const keptBytes = Buffer.byteLength(keptText, 'utf8');
-      const droppedBytes = head.bytes - keptBytes;
-      head.start += droppedBytes;
-      head.text = keptText;
-      head.bytes = keptBytes;
-      this.retainedBytes -= droppedBytes;
-      freed += droppedBytes;
-      break;
-    }
+    if (bytesToFree >= this.retainedBytes) return this.clearRetained();
+    const freed = this.discard(Math.ceil(bytesToFree));
+    if (!this.retainedBytes) this.clearRetained();
+    else if (this.storage.length > Math.max(256, 4 * this.retainedBytes)) this.resize(2 * this.retainedBytes);
     return freed;
   }
 
-  /** 清空全部保留内容（推进 startOffset 至 endOffset，保留总写入计数）。 */
   clearRetained(): number {
     const freed = this.retainedBytes;
-    this.chunks.length = 0;
-    this.retainedBytes = 0;
+    this.storage = Buffer.alloc(0);
+    this.head = this.retainedBytes = 0;
     return freed;
   }
 
-  /** 读取 [afterOffset, afterOffset + maxBytes) 的文本。 */
-  slice(afterOffset: number, maxBytes: number): BufferSlice {
+  /** Rewind an offset inside a code point. A metadata-only read consumes no output. */
+  slice(afterOffset: number, maxBytes: number, metadataOnly = false): BufferSlice {
     const requested = Math.max(0, Math.floor(afterOffset));
     const droppedBeforeOffset = this.startOffset;
     const droppedBytes = Math.max(0, droppedBeforeOffset - requested);
-    const dataLost = droppedBytes > 0;
-    let cursor = Math.max(requested, this.startOffset);
-    let budget = Math.max(1, Math.floor(maxBytes));
-    const parts: string[] = [];
-
-    for (const chunk of this.chunks) {
-      const chunkEnd = chunk.start + chunk.bytes;
-      if (chunkEnd <= cursor) continue;
-      if (budget <= 0) break;
-
-      // 需要从片段中间开始时，按字符边界切分；偏移按字节推进。
-      let text = chunk.text;
-      if (cursor > chunk.start) {
-        const skipBytes = cursor - chunk.start;
-        text = sliceByBytes(text, skipBytes);
+    let from = Math.min(this.retainedBytes, Math.max(0, requested - droppedBeforeOffset));
+    while (from > 0 && from < this.retainedBytes && this.continuation(from)) from--;
+    let to = metadataOnly ? from : Math.min(this.retainedBytes, from + Math.max(1, Math.floor(maxBytes)));
+    while (to > from && to < this.retainedBytes && this.continuation(to)) to--;
+    let text = '';
+    if (to > from) {
+      const pos = (this.head + from) % this.storage.length;
+      if (pos + to - from <= this.storage.length) {
+        text = this.storage.toString('utf8', pos, pos + to - from);
+      } else {
+        const both = Buffer.allocUnsafe(to - from);
+        this.copyRange(both, from, to - from);
+        text = both.toString('utf8');
       }
-      const textBytes = Buffer.byteLength(text, 'utf8');
-      if (textBytes <= budget) {
-        parts.push(text);
-        budget -= textBytes;
-        cursor += textBytes;
-        continue;
-      }
-      const clipped = takeByBytes(text, budget);
-      parts.push(clipped);
-      const clippedBytes = Buffer.byteLength(clipped, 'utf8');
-      cursor += clippedBytes;
-      budget = 0;
-      break;
     }
-
-    const text = parts.join('');
     return {
       text,
-      fromOffset: Math.max(requested, droppedBeforeOffset),
-      nextOffset: cursor,
-      droppedBeforeOffset,
-      droppedBytes,
-      dataLost,
-      truncatedInSlice: cursor < this.totalBytes && budget <= 0,
+      fromOffset: droppedBeforeOffset + from,
+      nextOffset: droppedBeforeOffset + to,
+      droppedBeforeOffset, droppedBytes, dataLost: droppedBytes > 0,
+      truncatedInSlice: to < this.retainedBytes,
     };
   }
 

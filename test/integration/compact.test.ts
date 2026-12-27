@@ -148,6 +148,11 @@ after(async () => {
 });
 
 test('四档工具集数量、名称与只读权限标记符合设计', async () => {
+  const budgets = { compact: 17_000, core: 15_000, readonly: 8_500, full: 90_000 };
+  const checkSize = (mode: ToolsetMode, tools: unknown[]) => {
+    const chars = JSON.stringify(tools).length;
+    assert.ok(chars <= budgets[mode], mode + ' tools/list schema grew to ' + chars + ' characters');
+  };
   const expected: Record<Exclude<ToolsetMode, 'full'>, string[]> = {
     compact: ['job_cancel', 'job_inspect', 'sftp_batch', 'sftp_browse', 'sftp_read_text', 'sftp_transfer', 'ssh_connection', 'ssh_exec', 'ssh_shell'],
     core: ['job_cancel', 'job_inspect', 'sftp_browse', 'sftp_read_text', 'sftp_transfer', 'ssh_connection', 'ssh_exec', 'ssh_shell'],
@@ -158,6 +163,7 @@ test('四档工具集数量、名称与只读权限标记符合设计', async ()
     const harness = await createClientForEnv({ SSH_MCP_TOOLSET: mode });
     try {
       const listed = await harness.client.listTools();
+      checkSize(mode, listed.tools);
       assert.deepEqual(listed.tools.map((t) => t.name).sort(), expected[mode]);
       for (const roName of ['job_inspect', 'sftp_browse', 'sftp_read_text']) {
         const tool = listed.tools.find((t) => t.name === roName);
@@ -178,9 +184,22 @@ test('四档工具集数量、名称与只读权限标记符合设计', async ()
   const fullHarness = await createClientForEnv({ SSH_MCP_TOOLSET: 'full' });
   try {
     const listed = await fullHarness.client.listTools();
+    checkSize('full', listed.tools);
     assert.equal(listed.tools.length, 34);
   } finally {
     await fullHarness.close();
+  }
+
+  // Include both optional password branches in the largest schema variant.
+  for (const mode of ['compact', 'core', 'readonly', 'full'] as const) {
+    const harness = await createClientForEnv({
+      SSH_MCP_TOOLSET: mode, SSH_MCP_ENABLE_PASSWORD_AUTH: 'true', SSH_MCP_ALLOW_PLAINTEXT_PASSWORD: 'true',
+    }, async () => { throw new Error('tools/list must never prompt'); });
+    try {
+      const { tools } = await harness.client.listTools();
+      assert.ok(JSON.stringify(tools).includes('plaintextPassword'));
+      checkSize(mode, tools);
+    } finally { await harness.close(); }
   }
 });
 
@@ -384,6 +403,12 @@ test('ssh_exec 与 ssh_shell：短命降噪、stdin、大输出续读、后台�
   const shellId = String(opened['shellId']);
   assert.ok(shellId.startsWith('sh_'));
   assert.match(String(opened['output']), /iFORT Bastion Menu/);
+  const summary = await call('job_inspect', { action: 'status', jobId: shellId, summaryOnly: true });
+  assert.equal(expectOk(summary)['nextOffset'], 0);
+  assert.ok(!('output' in expectOk(summary)));
+  assert.match(textOf(summary), /output not consumed/);
+  const full = expectOk(await call('job_inspect', { action: 'status', jobId: shellId, outputFormat: 'structured' }));
+  assert.match(String(full['output']), /iFORT Bastion Menu/);
 
   const step1 = expectOk(await call('ssh_shell', {
     action: 'send',

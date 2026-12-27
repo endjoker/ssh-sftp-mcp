@@ -1,7 +1,7 @@
 /**
  * SSH 连接管理：显式 connectionId、生命周期状态、并发上限、空闲回收、SFTP 会话复用。
  *
- * 决策：同一 endpoint 的重复 ssh_connect 仍创建独立连接，绝不按 host/user/auth 静默合并。
+ * 默认创建独立连接。显式 reuseExisting 才会复用就绪连接或共享相同范围的非交互握手。
  */
 
 import crypto from 'node:crypto';
@@ -11,6 +11,8 @@ import { Client, type Algorithms, type ClientChannel, type KeyboardInteractiveAu
 import type { Config } from './config.js';
 import { interactivePasswordHint, resolveAuth, windowsOpenSshAgentAvailable, type AuthInput } from './credentials.js';
 import { AppError } from './errors.js';
+import { SharedOperations } from './shared-operation.js';
+import { Availability } from './limiter.js';
 import {
   ALLOWED_HMAC_ALGORITHMS,
   defaultKnownHostsPath,
@@ -91,7 +93,7 @@ function authScopeOf(auth: AuthInput | ApprovedPassword): string {
     case 'agent':
       return 'agent';
     case 'password':
-      return `password:${auth.passwordEnv}`;
+      return `password:${auth.passwordEnv}:${auth.allowKeyboardInteractive !== false}`;
     case 'approvedPassword':
       return auth.scope;
   }
@@ -171,6 +173,8 @@ export interface ConnectionEntry {
   sftpLeases?: number;
   /** 共享 SFTP 通道最后一次使用时间。 */
   sftpLastUsedAt?: number;
+  /** Batch files waiting to start, woken on release, disconnect or cancellation. */
+  channelWaiters?: Availability;
 }
 
 interface PendingSftp {
@@ -188,6 +192,7 @@ export interface ConnectionManagerOptions {
 export class ConnectionManager extends EventEmitter {
   private readonly connections = new Map<string, ConnectionEntry>();
   private readonly pendingSftp = new Map<string, PendingSftp>();
+  private readonly handshakes = new SharedOperations<ConnectResult>();
   private readonly channelOpenWatchdogMs: number;
   private readonly channelCloseGraceMs: number;
   private readonly sftpOpenTimeoutMs?: number;
@@ -522,15 +527,38 @@ export class ConnectionManager extends EventEmitter {
     return true;
   }
 
-  connect(params: ConnectParams, requestSignal?: AbortSignal): Promise<ConnectResult> {
+  async connect(params: ConnectParams, requestSignal?: AbortSignal): Promise<ConnectResult> {
     if (params.reuseExisting === true) {
+      if (requestSignal?.aborted) throw abortError(requestSignal, 'SSH 连接请求已取消');
       if (params.auth.type === 'password' && !this.config.enablePasswordAuth) {
         throw new AppError('AUTH_FAILED', '密码认证已被服务配置禁用', {
           hint: '设置 SSH_MCP_ENABLE_PASSWORD_AUTH=true 后重启服务，或改用 keyPath/agent。',
         });
       }
-      const reused = this.tryReuseConnection(params, authScopeOf(params.auth), false);
-      if (reused) return Promise.resolve(reused);
+      const scope = authScopeOf(params.auth);
+      const reused = this.tryReuseConnection(params, scope, false);
+      if (reused) return reused;
+      // Keep different jump sessions, credentials, legacy opt-ins and timeouts independent.
+      // Interactive/approved password flows have their own authorization lifecycle.
+      const key = JSON.stringify([
+        normalizeHost(params.host).host, normalizePort(params.port), normalizeUsername(params.username),
+        params.viaConnectionId, scope, params.allowLegacyAlgorithms === true,
+        params.connectTimeoutMs ?? this.config.connectTimeoutMs,
+      ]);
+      const { value, joined } = await this.handshakes.run(key, async signal => {
+        const connected = await this.connectUsing(params, signal);
+        if (signal.aborted) {
+          await this.disconnect(connected.connectionId);
+          throw abortError(signal, 'SSH 连接请求已取消');
+        }
+        return connected;
+      }, requestSignal);
+      if (!joined) return value;
+      const ready = this.tryReuseConnection(params, scope, false);
+      if (!ready || ready.connectionId !== value.connectionId) {
+        throw new AppError('CONNECTION_LOST', '共享握手完成后连接或主机信任状态已改变');
+      }
+      return ready;
     }
     return this.connectUsing(params, requestSignal);
   }
@@ -786,6 +814,7 @@ export class ConnectionManager extends EventEmitter {
           if (entry.state === 'closed') return;
           const wasReady = entry.state === 'ready';
           entry.state = entry.state === 'closing' ? 'closed' : 'lost';
+          this.notifyChannelWaiters(entry);
           entry.endedAt = Date.now();
           entry.lastActivityAt = entry.endedAt;
           entry.sftp = undefined;
@@ -1034,6 +1063,34 @@ export class ConnectionManager extends EventEmitter {
     return true;
   }
 
+  private channelAvailable(entry: ConnectionEntry): boolean {
+    return entry.activeChannels < this.config.maxChannelsPerConnection ||
+      (!!entry.sftp && !entry.sftpLeases && !this.pendingSftp.has(entry.id));
+  }
+
+  private notifyChannelWaiters(entry: ConnectionEntry): void {
+    entry.channelWaiters?.notify();
+  }
+
+  /** Wait before submitting a batch file, without occupying a global transfer slot. */
+  async waitForChannel(connectionId: string, signal: AbortSignal): Promise<void> {
+    const entry = this.get(connectionId);
+    while (!this.channelAvailable(entry)) {
+      if (signal.aborted) throw this.channelWaitError(signal);
+      if (entry.state !== 'ready') throw new AppError('CONNECTION_LOST', '等待通道时 SSH 连接已关闭');
+      await (entry.channelWaiters ??= new Availability()).wait(signal)
+        .catch(() => { throw this.channelWaitError(signal); });
+    }
+    if (signal.aborted) throw this.channelWaitError(signal);
+    if (entry.state !== 'ready') throw new AppError('CONNECTION_LOST', '等待通道时 SSH 连接已关闭');
+  }
+
+  private channelWaitError(signal: AbortSignal): AppError {
+    return signal.reason?.name === 'TimeoutError'
+      ? new AppError('TRANSFER_TIMEOUT', '等待 SFTP 通道超时')
+      : abortError(signal, 'SFTP 通道等待已取消');
+  }
+
   /** 占用一个活动通道名额；满槽时优先回收空闲共享 SFTP 通道，仍超限时报 LIMIT_EXCEEDED。 */
   acquireChannel(connectionId: string): { entry: ConnectionEntry; release: () => void } {
     const entry = this.get(connectionId);
@@ -1055,6 +1112,7 @@ export class ConnectionManager extends EventEmitter {
         released = true;
         entry.activeChannels = Math.max(0, entry.activeChannels - 1);
         entry.lastActivityAt = Date.now();
+        this.notifyChannelWaiters(entry);
       },
     };
   }
@@ -1250,6 +1308,7 @@ export class ConnectionManager extends EventEmitter {
     const entry = this.connections.get(connectionId);
     if (!entry || entry.state !== 'ready') return;
     entry.state = 'lost';
+    this.notifyChannelWaiters(entry);
     this.logger.warn('ssh.connection.unresponsive', {
       connection: shortId(connectionId),
       reason,
@@ -1361,6 +1420,7 @@ export class ConnectionManager extends EventEmitter {
       released = true;
       entry.sftpLeases = Math.max(0, (entry.sftpLeases ?? 1) - 1);
       entry.sftpLastUsedAt = Date.now();
+      if (entry.sftpLeases === 0) this.notifyChannelWaiters(entry);
     };
   }
 
@@ -1507,11 +1567,16 @@ export class ConnectionManager extends EventEmitter {
   }
 
   /** 每次传输使用独立子系统，取消不会关闭同一连接上的其他操作。 */
-  openTransferSftp(connectionId: string, signal: AbortSignal): Promise<{ sftp: SFTPWrapper; close: () => void }> {
-    const abortError = (): AppError => (
-      signal.reason instanceof AppError ? signal.reason : new AppError('TRANSFER_CANCELLED', 'SFTP 传输通道打开已取消')
-    );
-    if (signal.aborted) throw abortError();
+  async openTransferSftp(connectionId: string, signal: AbortSignal, waitForSlot = false): Promise<{ sftp: SFTPWrapper; close: () => void }> {
+    const openingError = (): AppError => signal.reason?.name === 'TimeoutError'
+      ? new AppError('TRANSFER_TIMEOUT', '打开 SFTP 通道超时')
+      : abortError(signal, 'SFTP 传输通道打开已取消');
+    // A different operation can claim the slot after preflight. Re-check and
+    // acquire synchronously after the last await. No file operation has run yet.
+    while (waitForSlot && !this.channelAvailable(this.get(connectionId))) {
+      await this.waitForChannel(connectionId, signal);
+    }
+    if (signal.aborted) throw openingError();
     const { entry, release } = this.acquireChannel(connectionId);
     this.touch(entry);
     return new Promise((resolve, reject) => {
@@ -1536,7 +1601,7 @@ export class ConnectionManager extends EventEmitter {
           this.destroyUnresponsive(connectionId, 'SFTP transfer channel open unconfirmed');
         }, this.channelOpenWatchdogMs);
         watchdog.unref?.();
-        reject(abortError());
+        reject(openingError());
       };
       const onConnectionClose = (): void => {
         clearWatchdog();
@@ -1571,7 +1636,7 @@ export class ConnectionManager extends EventEmitter {
         if (signal.aborted) {
           release();
           this.closeLateSftp(connectionId, sftp, 'cancelled SFTP transfer channel close unconfirmed');
-          reject(abortError());
+          reject(openingError());
           return;
         }
         sftp.once('close', release);
@@ -1675,6 +1740,7 @@ export class ConnectionManager extends EventEmitter {
     const wasConnecting = entry.state === 'connecting';
     const wasLost = entry.state === 'lost';
     entry.state = 'closing';
+    this.notifyChannelWaiters(entry);
     this.pendingSftp.delete(connectionId);
 
     const children = [...this.connections.values()].filter(
@@ -1763,6 +1829,7 @@ export class ConnectionManager extends EventEmitter {
 
   async shutdown(): Promise<void> {
     this.closing = true;
+    this.handshakes.cancel(new AppError('TRANSFER_CANCELLED', 'Server is shutting down'));
     if (this.reaper) clearInterval(this.reaper);
     // 先关闭直连根连接（disconnect 内部会按先子后父级联），再兜底清理任何孤儿连接。
     const rootIds = [...this.connections.values()]

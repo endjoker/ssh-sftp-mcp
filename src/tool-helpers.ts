@@ -254,6 +254,8 @@ export interface ErrorRecoveryContext {
   host?: string;
   port?: number;
   username?: string;
+  viaConnectionId?: string;
+  allowLegacyAlgorithms?: boolean;
   connectionId?: string;
   jobId?: string;
   transferId?: string;
@@ -269,6 +271,8 @@ function defaultConnectNextAction(ctx: ErrorRecoveryContext): NextAction | undef
     host: ctx.host,
     ...(ctx.port !== undefined ? { port: ctx.port } : {}),
     username: ctx.username,
+    ...(ctx.viaConnectionId ? { viaConnectionId: ctx.viaConnectionId } : {}),
+    ...(ctx.allowLegacyAlgorithms === true ? { allowLegacyAlgorithms: true } : {}),
     auth,
   };
   return ctx.toolset === 'full'
@@ -322,8 +326,14 @@ export function buildErrorResponse(
       break;
     case 'CONNECTION_LOST':
       retryable = false;
-      outcome = 'unknown';
-      nextAction = defaultConnectNextAction(ctx) ?? listConnectionsAction(ctx.toolset);
+      // A failed handshake has no command outcome. Never change the route or
+      // authentication method to recover from a network / forwarding error.
+      outcome = ctx.host ? 'failed' : 'unknown';
+      if (ctx.host) toolError.hint ??= ctx.viaConnectionId
+        ? '检查原跳板连接和目标转发权限，保留原跳板与认证方式。'
+        : '检查目标地址、端口与网络连通性，保留原认证方式。';
+      nextAction = (ctx.jobId ? inspectJobAction(ctx.toolset, ctx.jobId) : undefined)
+        ?? listConnectionsAction(ctx.toolset);
       break;
     case 'CONNECTION_NOT_FOUND':
       retryable = false;
@@ -333,7 +343,10 @@ export function buildErrorResponse(
     case 'LIMIT_EXCEEDED':
       retryable = true;
       outcome = 'failed';
-      nextAction = listActiveJobsAction(ctx.toolset);
+      if (details?.['resource'] !== 'sftp_batches') nextAction = listActiveJobsAction(ctx.toolset);
+      else if (ctx.toolset === 'compact') {
+        nextAction = { tool: 'job_inspect', arguments: { action: 'list', jobType: 'batch', activeOnly: false } };
+      }
       break;
     case 'EXEC_TIMEOUT':
     case 'TRANSFER_TIMEOUT':
@@ -366,9 +379,7 @@ export function buildErrorResponse(
     case 'AUTH_FAILED':
       retryable = false;
       outcome = 'failed';
-      if (ctx.caps.desktopPromptAvailable && ctx.host && ctx.username) {
-        nextAction = defaultConnectNextAction(ctx);
-      }
+      toolError.hint ??= '检查用户名、原认证方式和凭据来源。切换登录方式前请确认用户意图。';
       break;
     case 'INVALID_ARGUMENT':
       retryable = false;
@@ -447,19 +458,11 @@ export function isTransferRetryable(
 }
 
 export function buildSyncTransferErrorResponse(
-  transfers: TransferManager,
-  transferId: string,
+  snapshot: ReturnType<TransferManager['status']>,
   error: unknown,
   ctx: ErrorRecoveryContext,
 ) {
   const toolError = toToolError(error);
-  let snapshot: ReturnType<TransferManager['status']> | undefined;
-  try {
-    snapshot = transfers.status(transferId);
-  } catch {
-    snapshot = undefined;
-  }
-  if (!snapshot) return buildErrorResponse(error, { ...ctx, transferId });
 
   const retryable = isTransferRetryable(snapshot, toolError.code);
   const outcome: UnifiedOutcome = snapshot.targetState === 'unknown'
@@ -733,6 +736,7 @@ export function buildDiagnosticsSummary(deps: {
   transfers: TransferManager;
   sftp: SftpService;
   commandBatches?: CommandBatches;
+  batches?: SftpBatches;
   outputBudget?: OutputBufferBudget;
   diagnostics: Diagnostics;
   startedAtMs: number;
@@ -784,6 +788,7 @@ export function buildDiagnosticsSummary(deps: {
       maxTotalBytes: deps.config.totalOutputBufferBytes,
     },
     dirCache,
+    ...(deps.batches ? { sftpBatches: deps.batches.stats() } : {}),
     recentErrorAndWarnCount: recentErrors,
   };
 }

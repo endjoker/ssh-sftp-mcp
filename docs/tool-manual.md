@@ -125,7 +125,7 @@ node dist/src/index.js --help
 | `connectTimeoutMs` | `integer (1000..120000)` | 服务端默认 | 单次建连超时 |
 | `viaConnectionId` | `string` | — | 已就绪的跳板机 `connectionId`（ProxyJump，最多 4 跳） |
 | `allowLegacyAlgorithms` | `boolean` | `false` | 按需追加老旧 SHA-1/CBC 算法（需服务端允许） |
-| `reuseExisting` | `boolean` | `false` | 若存在同主机/端口/账号/跳板链/认证作用域且整条链路仍受信任的就绪连接，直接复用不重复握手或弹窗 |
+| `reuseExisting` | `boolean` | `false` | 复验目标与跳板链的信任后复用唯一匹配的就绪会话。首次建连时，非交互请求的目标、端口、账号、跳板 ID、认证来源、键盘交互选项、旧算法策略和超时均一致才共享握手。独立取消只结束当前调用，全部取消时终止握手。按次授权窗口不合并 |
 | `connectionId` | `string` | `disconnect` 必填 | 目标连接 ID |
 | `dryRun` | `boolean` | `false` | `disconnect` 时仅预览将级联关闭的子连接与受影响作业数，不实际断开 |
 | `requestId` | `string (req_*)` | `cancel_request` 必填 | 取消挂起的交互式登录请求 |
@@ -167,14 +167,14 @@ node dist/src/index.js --help
 | `action` | `'status' \| 'list' \| 'connections' \| 'diagnostics'` | 必填 | 查询动作 |
 | `jobId` | `string` | `status` 必填 | 作业 ID（按前缀自动路由：`t_*`、`x_*`、`b_*`、`req_*`、`sh_*`） |
 | `waitMs` | `integer (0..30000)` | `0` | **`status` 事件驱动长轮询等待时间**：有新输出、进度变更或进入终态时立即唤醒返回；客户端取消仅解除等待，不取消后台任务 |
-| `summaryOnly` | `boolean` | `false` | `status` 时省略输出正文仅看元数据；`diagnostics` 时返回运行时资源与缓存占用汇总指标 |
+| `summaryOnly` | `boolean` | `false` | `status` 时只查元数据。任务和 PTY 不消费未展示的正文，目录批次省略 `files` 并返回 `pendingConfirmations` 和 `needsConfirmation`。`diagnostics` 时返回资源、批次及缓存指标 |
 | `onlyFailed` | `boolean` | `false` | 查询 `b_*` 批次时仅列出 `failed`/`interrupted`/`unknown` 文件 |
 | `jobType` | `'all' \| 'task' \| 'transfer' \| 'batch' \| 'shell' \| 'request'` | `'all'` | `list` 按作业类型过滤 |
 | `stdoutAfterOffset` / `stderrAfterOffset` | `integer >= 0` | `0` | `t_*` 增量读取起始字节偏移 |
 | `afterOffset` | `integer >= 0` | `0` | `sh_*` PTY 缓冲增量读取起始字节偏移 |
 | `maxBytes` | `integer (256..1048576)` | `65536` | 单次读取每流最大字节数 |
 | `outputFormat` | `'text' \| 'structured' \| 'both'` | `'text'` | 正文载体位置（默认放文本块，减少 JSON 重复占用） |
-| `offset` / `limit` | `integer >= 0` / `1..200` | `0` / `20` | `list`、`b_*` 状态或 `diagnostics` 分页 |
+| `offset` / `limit` | `integer >= 0` / `1..200` | `0` / `20` | `list`、`b_*` 状态或 `diagnostics` 分页。诊断先过滤，再从最新事件向前取页，页内按时间正序。用 `nextOffset` 读取更早事件，新增事件会移动分页位置 |
 | `activeOnly` | `boolean` | `true` | `list` 默认仅返回活动作业（且隐藏单次即完结的短命 `ssh_exec`） |
 | `includeAliases` | `boolean` | `true` | `connections` 时是否附带 `~/.ssh/config` 别名列表 |
 | `connectionId` / `targetId` / `level` | `string` / `'debug'\|'info'\|'warn'\|'error'` | — | `list` 或 `diagnostics` 过滤条件 |
@@ -195,6 +195,8 @@ node dist/src/index.js --help
 ---
 
 ### 4.3 `sftp_browse` — 只读目录列表与文件元数据
+
+相同连接、路径与路径风格的并发首页请求共用一次扫描，允许不同的 `pageSize`。稍后重新取首页会重新扫描，`refresh=true` 始终单独扫描。单页无需缓存，旧游标继续访问原快照，直到有效期结束、预算回收或连接断开。快照失效时从首页重新开始，不能把新旧两次扫描的页拼接。
 
 - **权限注解**：`readOnlyHint: true`，`destructiveHint: false`
 - **核心参数**：
@@ -224,14 +226,17 @@ node dist/src/index.js --help
 | `remotePath` | `string` | 必填 | 远端常规文件路径 |
 | `mode` | `'tail' \| 'range'` | `'tail'` | `tail` 读尾部，`range` 从 `offset` 顺序读取 |
 | `offset` | `integer >= 0` | `0` | `range` 模式起始字节偏移 |
-| `length` | `integer (1..readTextMaxBytes)` | `65536` | 读取字节上限（受 `SSH_MCP_READ_TEXT_MAX_BYTES` 限制） |
-| `expectedSize` | `integer >= 0` | — | 续读时传入上次看到的 `fileSize`，文件被截断/轮转时会给出明确提示 |
+| `length` | `integer (1..readTextMaxBytes)` | `min(65536, readTextMaxBytes)` | 返回的源文件字节上限。`range` 窗口容不下首个完整字符时返回 `INVALID_ARGUMENT`，保持原偏移并改用至少 4 字节。`full` 模式最小值为 256 |
+| `expectedSize` | `integer >= 0` | — | 传上次的 `fileSize`。文件缩小返回 `SOURCE_CHANGED`，增长时附带提示。仅比较大小无法识别同大小轮转 |
+| `expectedAnchor` | `string` | — | 按需传上次的 `nextAnchor`，配合 `mode="range"` 和 `offset=nextOffset` 校验相邻内容。校验不符返回 `SOURCE_CHANGED` |
 | `remotePathStyle` | `'posix' \| 'windows'` | `'posix'` | 路径风格 |
 | `outputFormat` | `'text' \| 'structured' \| 'both'` | `'text'` | 返回格式 |
 
 ---
 
 ### 4.5 `ssh_exec` — 统一命令执行（短等待自动转后台）
+
+`stdout`、`stderr`、PTY 和命令批次都按 UTF-8 字节计数。偏移在字符内部时回退到该字符起点，按实际返回范围填写 `fromOffset` 和 `nextOffset`。缓冲区满时只裁剪必要的完整字符，遇到 `dataLost=true` 时查看 `droppedBytes`。命令未结束且没有积压时按提示使用 `waitMs`，有积压时立即从返回的偏移续读。等待中的调用持有原任务结果，历史记录容量紧张时仍可取得首次响应。
 
 - **权限注解**：`readOnlyHint: false`，`destructiveHint: true`
 - **说明**：非交互式执行远端命令（无 PTY）。默认等待 `waitMs=15000ms`；若仍在运行则平滑返回 `taskId`（`t_*`）及续读提示，不会强杀远端进程。传 `waitMs=0` 立即转后台。
@@ -292,6 +297,8 @@ node dist/src/index.js --help
 | `allowNonAtomicNoOverwrite` | `boolean` | `false` | 当远端不支持原子不覆盖扩展（如 `hardlink@openssh.com`）时，是否允许降级 |
 | `expectedSha256` | `64 位十六进制` | — | 预期 SHA-256，不匹配则拒绝发布并清理临时文件 |
 
+已知文件大小的下载与上传回读最多预读 8 个 256 KiB 数据块，乱序回包按偏移交付，消费端暂停时不会无限缓存。传输结果按完成顺序保留最多 128 条，最长一小时。发布结果未知时先核实目标，避免重复写入。
+
 ---
 
 ### 4.8 `job_cancel` — 统一作业取消/关闭
@@ -324,7 +331,11 @@ node dist/src/index.js --help
 | `confirmUnknownFiles` | `Array<string \| {relativePath, verificationToken}>` | — | 对发布回执丢失进入 `unknown` 的文件，需先普通 `run` 完成全量 SHA-256 核验获取一次性随机令牌 `vt_*`，再显式传 `{relativePath, verificationToken}` 或 `"path@vt_..."` 确认重传（**禁止仅凭裸文件名覆盖**） |
 | `force` | `boolean` | `false` | `discard` 时即使远端失联/清理失败也强制释放内存批次槽位 |
 
-> 批次上限：单批最多 1,000 文件、扫描最多 5,000 项、进程内最多保留 16 个批次（满槽时自动 LRU 淘汰最早结束且无残留临时文件的终态批次）。
+单批最多 1,000 个文件，扫描最多 5,000 项，进程内最多 16 个批次。新计划扫描成功后才会回收最近最少使用的已完成、无临时文件批次。容量回收会保留待确认、待重试、待清理和未执行的计划。没有合适的回收对象时返回 `LIMIT_EXCEEDED`。先用 `job_inspect(action="list", jobType="batch", activeOnly=false)` 查看清单，再明确丢弃不需要的批次。
+
+批次运行中，每个普通文件使用一个独立 SFTP 通道完成父目录复核及传输。通道或传输名额忙时等待释放，可用 `job_cancel` 取消。排队受 `SSH_MCP_TRANSFER_TIMEOUT_MS` 限制，等待超时会中断当前项并保留后续待处理项。用 `job_inspect(action="diagnostics", targetId="b_...")` 可查计划、启动与结束事件。
+
+容量回收与过期清理分开处理。非运行、无临时文件的批次一小时未访问后可能过期，包括含 `unknown` 的批次。查询具体批次状态会刷新访问时间，仅列出清单不会延长保存时间。批次、令牌与断点仅在当前服务进程内有效。
 
 ---
 
@@ -350,7 +361,7 @@ node dist/src/index.js --help
 ### 场景 A：大日志高效排查（不下载整文件）
 1. `sftp_browse(action="stat")` 确认文件大小与类型；
 2. `sftp_read_text(mode="tail", length=65536)` 直接读尾部最新日志；
-3. 需要翻看历史或持续追更时，用 `mode="range"` 配合 `offset` 与 `expectedSize` 顺序读取。
+3. 顺序追更时传 `mode="range"`、`offset=nextOffset` 和 `expectedSize=fileSize`。如果上次返回 `nextAnchor`，可以同时传 `expectedAnchor=nextAnchor`。服务核对上次返回内容最后最多 64 字节的摘要。正常追加可继续读取，遇到 `SOURCE_CHANGED` 应重新取样。局部内容相同的替换无法保证识别。
 
 ### 场景 B：长耗时命令与大输出续读
 1. `ssh_exec(command="...", waitMs=0, timeoutMs=600000)` 立即拿到 `taskId`；
@@ -419,7 +430,7 @@ node dist/src/index.js --help
 | `AUTH_FAILED` | 认证失败、密码变量缺失、密码/明文开关未开，或服务端要求 OTP 二次挑战 |
 | `POLICY_DENIED` | 命中主机/本机路径/远端路径白名单拦截、软链接逃逸防护，或命令批次跨主机/跳板链重试 |
 | `LIMIT_EXCEEDED` | 连接、通道、任务、PTY、传输、批次或目录快照缓存达到上限；查 `job_inspect(action="diagnostics", summaryOnly=true)` 定位瓶颈 |
-| `CONNECTION_NOT_FOUND` / `CONNECTION_LOST` | 连接不存在、已关闭或中途断开；断线后在途命令标记为未知，不自动重放 |
+| `CONNECTION_NOT_FOUND` / `CONNECTION_LOST` | 建连中断时核对原目标、端口、跳板及转发权限，保留原认证选择。执行中断后先查会话、命令或传输状态，不自动重放 |
 | `CONNECT_TIMEOUT` / `EXEC_TIMEOUT` / `TRANSFER_TIMEOUT` | 建连、执行或传输超时；传输超时请核查返回的 `transferId` 与 `targetState` |
 | `COMMAND_RESULT_UNKNOWN` | 远端命令状态未知；先通过只读命令核验远端实际状态，绝不盲目重放 |
 | `RETRY_NOT_ALLOWED` | 当前步骤或 `unknown` 文件禁止默认重试；须先核验并按要求传入确认令牌 |

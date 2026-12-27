@@ -55,14 +55,22 @@ export class Diagnostics {
   }
 
   recent(limit: number, filter?: string | DiagnosticsFilter) {
+    return this.page(limit, 0, filter).events;
+  }
+
+  /** Offset counts matching events backwards from the newest. Keep each page chronological. */
+  page(limit: number, offset: number, filter?: string | DiagnosticsFilter) {
     const normalized: DiagnosticsFilter = typeof filter === 'string' ? { transferId: filter } : (filter ?? {});
-    return this.events.filter((entry) => {
+    const matching = this.events.filter((entry) => {
       if (normalized.level !== undefined && entry.level !== normalized.level) return false;
       if (normalized.transferId !== undefined && !matchesId(entry.fields['transferId'], normalized.transferId)) return false;
       if (normalized.batchId !== undefined && !matchesId(entry.fields['batchId'], normalized.batchId)) return false;
       if (normalized.connectionId !== undefined && !matchesId(entry.fields['connection'], normalized.connectionId)) return false;
       if (normalized.taskId !== undefined && !matchesId(entry.fields['task'], normalized.taskId)) return false;
       return true;
-    }).slice(-limit);
+    });
+    const end = Math.max(0, matching.length - offset);
+    const start = Math.max(0, end - limit);
+    return { events: matching.slice(start, end), nextOffset: start > 0 ? offset + limit : null, total: matching.length };
   }
 }

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import { buffer as collect } from 'node:stream/consumers';
+import { finished } from 'node:stream/promises';
 import { test } from 'node:test';
 import type { SFTPWrapper } from 'ssh2';
-import { hashRemoteFile, resolveRemoteHashConcurrency } from '../../src/sftp.js';
+import { createRemoteReadStream, hashRemoteFile, resolveRemoteHashConcurrency } from '../../src/sftp.js';
 
 function sha256Hex(data: Buffer): string {
   return crypto.createHash('sha256').update(data).digest('hex');
@@ -10,7 +12,7 @@ function sha256Hex(data: Buffer): string {
 
 function createFakeSftp(
   data: Buffer,
-  options: { maxBytesPerRead?: number; delayMs?: number } = {},
+  options: { maxBytesPerRead?: number; delayMs?: number; delayFirst?: boolean } = {},
 ) {
   let readCalls = 0;
   let currentInflight = 0;
@@ -45,7 +47,10 @@ function createFakeSftp(
         cb(null, n);
       };
 
-      if (options.delayMs && options.delayMs > 0) {
+      if (options.delayFirst && position === 0) {
+        setTimeout(finish, 15);
+      } else if (options.delayMs && options.delayMs > 0) {
+
         setTimeout(finish, options.delayMs);
       } else {
         setImmediate(finish);
@@ -140,4 +145,58 @@ test('hashRemoteFile：文件较 sizeHint 增大、缩小或服务端短读上�
   const shortHash = await hashRemoteFile(fakeShort.sftp, '/short.bin', new AbortController().signal, shortReadData.length);
   assert.equal(shortHash, sha256Hex(shortReadData));
   assert.equal(fakeShort.stats().closed, true);
+});
+
+test('SFTP 顺序预读：乱序短读、断点、无大小提示和前缀边界', async () => {
+  const data = crypto.randomBytes(4 * 1024 * 1024 + 113);
+  const fake = createFakeSftp(data, { maxBytesPerRead: 31_951, delayFirst: true });
+  const actual = await collect(createRemoteReadStream(fake.sftp, '/data', { size: data.length }));
+  assert.equal(sha256Hex(actual), sha256Hex(data));
+  assert.equal(fake.stats().maxInflightObserved, 8);
+  assert.equal(fake.stats().closed, true);
+  const resumed = createFakeSftp(data);
+  assert.deepEqual(await collect(createRemoteReadStream(resumed.sftp, '/data', {
+    size: data.length, start: 12345,
+  })), data.subarray(12345));
+  const prefix = createFakeSftp(data);
+  assert.deepEqual(await collect(createRemoteReadStream(prefix.sftp, '/prefix', {
+    size: 4096, prefixOnly: true,
+  })), data.subarray(0, 4096));
+  assert.equal(prefix.stats().readCalls, 1);
+  const unknown = createFakeSftp(data);
+  assert.deepEqual(await collect(createRemoteReadStream(unknown.sftp, '/data')), data);
+  assert.equal(unknown.stats().maxInflightObserved, 1);
+});
+
+test('SFTP 顺序预读：背压限制在途数据，取消后迟到回调不能触发更多读取', async () => {
+  const data = Buffer.alloc(8 * 1024 * 1024);
+  const fake = createFakeSftp(data, { delayFirst: true });
+  const stream = createRemoteReadStream(fake.sftp, '/paused', { size: data.length });
+  const ready = new Promise<void>(resolve => stream.once('readable', resolve));
+  stream.read(0);
+  await ready;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(fake.stats().readCalls, 8);
+  stream.destroy();
+  const late = createFakeSftp(data, { delayMs: 15 });
+  const pending = createRemoteReadStream(late.sftp, '/cancel', { size: data.length });
+  const stopped = finished(pending);
+  pending.resume();
+  await new Promise(resolve => setImmediate(resolve));
+  pending.destroy(new Error('cancelled'));
+  await assert.rejects(stopped, /cancelled/);
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(late.stats().closed, true);
+  assert.equal(late.stats().readCalls, 8);
+});
+
+test('SFTP 顺序预读：空文件只探测一次，读取期增长和缩短均拒绝发布', async () => {
+  const empty = createFakeSftp(Buffer.alloc(0));
+  assert.equal((await collect(createRemoteReadStream(empty.sftp, '/empty', { size: 0 }))).length, 0);
+  assert.equal(empty.stats().readCalls, 1);
+  for (const size of [0, 9, 11]) {
+    const fake = createFakeSftp(Buffer.alloc(10));
+    await assert.rejects(collect(createRemoteReadStream(fake.sftp, '/changed', { size })), { code: 'TRANSFER_FAILED' });
+    assert.equal(fake.stats().closed, true);
+  }
 });

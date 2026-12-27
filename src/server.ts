@@ -326,6 +326,7 @@ const readTextOutputSchema = z.object({
   nextOffset: z.number(),
   fileSize: z.number(),
   snapshotSize: z.number().nullable(),
+  nextAnchor: z.string().optional(),
   eof: z.boolean(),
   truncated: z.boolean(),
   mtime: z.string().nullable(),
@@ -406,7 +407,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
   const tasks = new TaskManager(config, manager, logger, outputBudget);
   const shells = new ShellManager(config, manager, logger, outputBudget);
   const sftp = new SftpService(config, manager, logger);
-  const batches = new SftpBatches(config, manager, sftp, transfers);
+  const batches = new SftpBatches(config, manager, sftp, transfers, logger);
   const commandBatches = new CommandBatches(config, manager, logger, undefined, outputBudget);
 
   const fullAuthInstructions = [
@@ -500,8 +501,8 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     {
       title: 'Connect via SSH',
       description:
-        `Connects to the specified host (supports optional ProxyJump viaConnectionId, opt-in reuseExisting, and opt-in allowLegacyAlgorithms). ${fullConnectAuthDesc} ` +
-        'Exec and SFTP use connectionId after readiness. This tool can connect to any network-reachable address bounded by host allowlist/firewall.',
+        `Connect via SSH or ProxyJump within host policy and firewall limits. ${fullConnectAuthDesc} ` +
+        'Use the ready connectionId for exec and SFTP.',
       inputSchema: {
         host: z.string().min(1).describe('Target hostname, IPv4, or IPv6 (IPv6 may be written as [::1])'),
         port: z.number().int().min(1).max(65535).default(22),
@@ -513,7 +514,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         allowLegacyAlgorithms: z.boolean().optional()
           .describe('Opt-in to append legacy SHA-1/CBC algorithms for old servers (requires SSH_MCP_ALLOW_LEGACY_ALGORITHMS=true)'),
         reuseExisting: z.boolean().default(false)
-          .describe('Reuse an existing matching ready connection when host trust and auth scope match'),
+          .describe('Reuse a trusted matching session or share an identical non-interactive handshake'),
       },
       outputSchema: connectOutputSchema,
       annotations: {
@@ -549,7 +550,10 @@ export function buildServer(deps: ServerDeps): BuiltServer {
         return ok(buildConnectPayload(info), formatConnectSuccessText(info));
       } catch (error) {
         logger.warn('tool.ssh_connect.failed', { code: toToolError(error).code });
-        return fail(error, { host: args.host, port: args.port, username: args.username });
+        return fail(error, {
+          host: args.host, port: args.port, username: args.username,
+          viaConnectionId: args.viaConnectionId, allowLegacyAlgorithms: args.allowLegacyAlgorithms,
+        });
       }
     },
   );
@@ -1356,20 +1360,21 @@ export function buildServer(deps: ServerDeps): BuiltServer {
     {
       title: 'Read a remote text file range',
       description:
-        'Reads a bounded range of a regular remote text file, typically the tail of a log. Rejects symbolic links and non-regular files. ' +
-        'Offsets are UTF-8 byte offsets; tail starts at the first complete character in the window and range.nextOffset points to the first complete character not returned. ' +
-        'By default the body stays in structuredContent with a short text summary; outputFormat=text puts the body in the text block. ' +
-        'mode=tail reads the last `length` bytes; mode=range reads from a byte offset. Use sftp_download when the whole file is needed.',
+        'Read a UTF-8 log tail or byte range from a regular file. Symlinks are rejected. ' +
+        'Start at the first complete character and resume at nextOffset. ' +
+        'The body defaults to structuredContent. Use outputFormat=text for inline text or sftp_download for whole files.',
       inputSchema: {
         connectionId: z.string().min(1),
         remotePath: z.string().min(1),
         remotePathStyle,
         mode: z.enum(['tail', 'range']).default('tail'),
         offset: z.number().int().min(0).default(0).describe('Byte offset for range mode; ignored in tail mode'),
-        length: z.number().int().min(256).max(config.readTextMaxBytes).default(65536)
-          .describe('Maximum bytes returned in this call; up to 3 extra bytes may be inspected at each boundary for UTF-8 alignment'),
+        length: z.number().int().min(256).max(config.readTextMaxBytes).default(Math.min(65_536, config.readTextMaxBytes))
+          .describe('Maximum source bytes returned, aligned to UTF-8 boundaries'),
         expectedSize: z.number().int().min(0).optional()
-          .describe('Snapshot size from an earlier tail; a smaller file now returns SOURCE_CHANGED'),
+          .describe('Pass prior fileSize to detect shrinkage (SOURCE_CHANGED)'),
+        expectedAnchor: z.string().max(64).optional()
+          .describe('Pass nextAnchor with offset=nextOffset to check recent bytes for rotation (best effort)'),
         outputFormat: bodyOutputFormat,
       },
       outputSchema: readTextOutputSchema,
@@ -1384,6 +1389,7 @@ export function buildServer(deps: ServerDeps): BuiltServer {
           offset: args.offset,
           length: args.length,
           ...(args.expectedSize !== undefined ? { expectedSize: args.expectedSize } : {}),
+          ...(args.expectedAnchor !== undefined ? { expectedAnchor: args.expectedAnchor } : {}),
         }, extra.signal);
         const summary =
           `${result.remotePath} ${result.mode} bytes=${result.startOffset}..${result.nextOffset}/${result.fileSize} ` +
@@ -1423,15 +1429,14 @@ export function buildServer(deps: ServerDeps): BuiltServer {
       sftp.transfer(direction, args, progress, signal, abort), requestSignal);
   };
   const sync = async (direction: Direction, args: TransferParams, requestSignal: AbortSignal) => {
-    let transferId: string | undefined;
+    let job: ReturnType<typeof start> | undefined;
     try {
-      const job = start(direction, args, requestSignal);
-      transferId = job.status.transferId;
+      job = start(direction, args, requestSignal);
       const result = await job.completion;
       return ok({ ...result }, `Transfer complete: ${result.bytes} B, sha256=${result.sha256}, atomicPublish=${result.atomicPublish}`);
     } catch (error) {
-      if (transferId) {
-        return buildSyncTransferErrorResponse(transfers, transferId, error, errCtx({ connectionId: args.connectionId }));
+      if (job) {
+        return buildSyncTransferErrorResponse(job.snapshot(), error, errCtx({ connectionId: args.connectionId }));
       }
       return fail(error, { connectionId: args.connectionId });
     }

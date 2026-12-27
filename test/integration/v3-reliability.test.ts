@@ -411,6 +411,35 @@ test('P1-03 & P1-04: 发布回执丢失保护 unknown 文件不默认覆写，�
     assert.notEqual(v2Token, v1Token);
     assert.notEqual(v2Token, preRetryToken);
 
+    // 16 个槽位中仅普通已完成批次可淘汰，待确认记录和令牌都必须保留。
+    const preview = () => app.call('sftp_batch', {
+      action: 'plan', connectionId: connId, direction: 'upload', localRoot: srcDir,
+      remoteRoot: toRemotePath(dstDir), remotePathStyle: REMOTE_STYLE, overwrite: false,
+    });
+    const cleanId = expectOk(await preview())['batchId'];
+    expectOk(await app.call('sftp_batch', { action: 'run', batchId: cleanId }));
+    const status = (jobId: unknown, summaryOnly = false) => app.call('job_inspect', {
+      action: 'status', jobId, summaryOnly, waitMs: 500,
+    });
+    assert.equal(expectOk(await status(cleanId))['state'], 'completed');
+    for (let i = 0; i < 14; i++) expectOk(await preview());
+    const mini = expectOk(await status(batchId, true));
+    assert.equal(mini['pendingConfirmations'], 1);
+    assert.equal(mini['needsConfirmation'], true);
+    assert.ok(!('files' in mini));
+    assert.ok(!JSON.stringify(mini).includes(v2Token));
+    const badPreview = await app.call('sftp_batch', {
+      action: 'plan', direction: 'upload', connectionId: connId, localRoot: path.join(srcDir, 'missing'),
+      remoteRoot: toRemotePath(dstDir), remotePathStyle: REMOTE_STYLE,
+    });
+    assert.equal(badPreview.isError, true);
+    assert.equal(expectOk(await status(cleanId))['state'], 'completed');
+    expectOk(await preview());
+    assert.equal((await status(cleanId)).isError, true);
+    expectErr(await preview(), 'LIMIT_EXCEEDED');
+    assert.ok(JSON.stringify(expectOk(await status(batchId))).includes(v2Token));
+    assert.equal(fs.readFileSync(dstFile, 'utf8'), 'modified-again-v2-must-not-overwrite');
+
     // 显式携带最新核验令牌确认后允许重传
     expectOk(await app.call('sftp_batch', {
       action: 'run',
@@ -546,6 +575,22 @@ test('P2-01 & P2-02: 单通道连接交替执行 SFTP 与 SSH、目录分页快�
       action: 'list', connectionId: connId, remotePath: toRemotePath(dirA), remotePathStyle: REMOTE_STYLE, pageSize: 10, refresh: true,
     }));
     assert.equal(refreshed['totalEntries'], 7);
+    const list = (args: Record<string, unknown> = {}) => app.call('sftp_browse', {
+      action: 'list', connectionId: connId, remotePath: toRemotePath(dirA), remotePathStyle: REMOTE_STYLE,
+      pageSize: 3, ...args,
+    });
+    const scans = () => ssh.requests.filter(op => op === 'opendir').length;
+    const before = scans();
+    const pages = await Promise.all([2, 3, 4, 5].map(pageSize => list({ pageSize })));
+    assert.equal(scans() - before, 1);
+    expectOk(await list({ refresh: true }));
+    for (const page of pages) {
+      const next = expectOk(page)['nextCursor'];
+      assert.ok(next);
+      assert.equal(expectOk(await list({ cursor: next }))['totalEntries'], 7);
+    }
+    assert.equal(expectOk(await list({ cursor }))['totalEntries'], 6);
+    assert.equal(scans() - before, 2);
   } finally {
     await app.close();
   }
@@ -593,10 +638,15 @@ test('P2-04, P2-05, P2-06, P2-08, P2-09 & P3-04: 级联统计/dryRun、长轮询
   }, { desktopPromptAvailable: false });
   try {
     // P2-08: 连接复用不产生新握手；不同参数/撤销后禁止复用
-    const c1 = expectOk(await app.call('ssh_connection', {
+    const beforeConnect = handshakes;
+    const cold = (await Promise.all(Array.from({ length: 4 }, () => app.call('ssh_connection', {
       action: 'connect', host: '127.0.0.1', port: ssh.port, username: 'tester',
-      auth: { type: 'password', passwordEnv: PASSWORD_ENV },
-    }));
+      auth: { type: 'password', passwordEnv: PASSWORD_ENV }, reuseExisting: true,
+    })))).map(expectOk);
+    assert.equal(handshakes - beforeConnect, 1);
+    assert.equal(new Set(cold.map(info => info['connectionId'])).size, 1);
+    assert.equal(cold.filter(info => info['reused'] === true).length, 3);
+    const c1 = cold.find(info => info['reused'] === false)!;
     assert.equal(c1['reused'], false);
     const parentId = String(c1['connectionId']);
     const afterFirst = handshakes;
@@ -1257,4 +1307,248 @@ test('收口回归：输出预算回收保留历史任务元信息且目录快�
   } finally {
     await app.close();
   }
+});
+
+async function withLoopback(
+  env: Record<string, string>,
+  check: (app: Awaited<ReturnType<typeof createApp>>, connectionId: string, dir: string) => Promise<void>,
+) {
+  const previous = process.env[PASSWORD_ENV];
+  process.env[PASSWORD_ENV] = PASSWORD;
+  const ssh = await startTestSshServer({ password: PASSWORD });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-mcp-check-'));
+  try {
+    const knownHosts = path.join(dir, 'known_hosts');
+    fs.writeFileSync(knownHosts, ssh.knownHostsLine() + '\n');
+    const app = await createApp({ SSH_MCP_TOOLSET: 'compact', SSH_MCP_KNOWN_HOSTS: knownHosts, ...env });
+    try {
+      const full = env['SSH_MCP_TOOLSET'] === 'full';
+      const connected = expectOk(await app.call(full ? 'ssh_connect' : 'ssh_connection', {
+        ...(!full ? { action: 'connect' } : {}), host: '127.0.0.1', port: ssh.port, username: 'tester',
+        auth: { type: 'password', passwordEnv: PASSWORD_ENV },
+      }));
+      await check(app, String(connected['connectionId']), dir);
+    } finally { await app.close(); }
+  } finally {
+    await ssh.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (previous === undefined) delete process.env[PASSWORD_ENV];
+    else process.env[PASSWORD_ENV] = previous;
+  }
+}
+
+test('历史容量满时保留前台命令首份响应，摘要不消费正文，空轮询提供 waitMs', async () => {
+  await withLoopback({ SSH_MCP_MAX_RETAINED_TASKS: '4' }, async ({ call }, connectionId) => {
+    const run = (command: string, waitMs = 2000) => call('ssh_exec', {
+      command, connectionId, waitMs, maxBytes: 256, outputFormat: 'structured',
+    });
+    const first = run('test:stdout-then-stderr');
+    const inspect = (jobId: unknown, more: Record<string, unknown> = {}) => call('job_inspect', {
+      action: 'status', jobId, outputFormat: 'structured', ...more,
+    });
+    for (let i = 0; i < 5; i++) {
+      const other = expectOk(await run('test:lines'));
+      assert.equal(other['terminal'], true);
+      assert.equal((other['stdout'] as { eof: boolean }).eof, false);
+    }
+    const completed = expectOk(await first);
+    assert.equal(completed['state'], 'completed');
+    assert.equal(completed['exitCode'], 0);
+    const id = completed['taskId'];
+    assert.ok(id);
+    const summary = await inspect(id, { summaryOnly: true });
+    const stdout = expectOk(summary)['stdout'] as Record<string, unknown>;
+    assert.equal(stdout['nextOffset'], 0);
+    assert.equal(stdout['eof'], false);
+    assert.ok(!('text' in stdout));
+    assert.match(textOf(summary), /output not consumed/);
+    assert.doesNotMatch(textOf(summary), /waitMs=/);
+    const replay = expectOk(await inspect(id));
+    assert.match((replay['stdout'] as { text: string }).text, /^stdout-first-/);
+    const nonzero = expectOk(await run('test:exit3'));
+    assert.equal(nonzero['exitCode'], 3);
+    assert.equal(nonzero['success'], false);
+    assert.ok(nonzero['taskId']);
+    const bg = await run('test:slow', 0);
+    assert.match(textOf(bg), /waitMs=10000/);
+    const cancelled = expectOk(await call('job_cancel', { jobId: expectOk(bg)['taskId'] }));
+    assert.equal(cancelled['cancelRequested'], true);
+    const timed = expectOk(await call('ssh_exec', { connectionId, command: 'test:slow', waitMs: 2000, timeoutMs: 1000 }));
+    assert.ok(timed['taskId']);
+    let state = timed;
+    for (let i = 0; !state['terminal'] && i < 8; i++) {
+      state = expectOk(await inspect(timed['taskId'], {
+        stdoutAfterOffset: (state['stdout'] as { nextOffset: number }).nextOffset, waitMs: 500,
+      }));
+    }
+    assert.equal(state['state'], 'expired');
+    assert.equal(state['outcome'], 'timed_out');
+  });
+});
+
+test('批次等候通道可取消、可超时和重试，父目录准备与传输共享文件通道，诊断按批次分页', async () => {
+  await withLoopback({ SSH_MCP_MAX_CHANNELS_PER_CONNECTION: '1', SSH_MCP_TRANSFER_TIMEOUT_MS: '1200' },
+    async ({ call, built }, connectionId, dir) => {
+      const src = path.join(dir, 'in');
+      const dst = path.join(dir, 'out');
+      fs.mkdirSync(path.join(src, 'sub'), { recursive: true });
+      fs.mkdirSync(dst);
+      for (let i = 0; i < 5; i++) fs.writeFileSync(path.join(src, 'sub', String(i)), 'file-' + i);
+      const batchId = expectOk(await call('sftp_batch', {
+        action: 'plan', direction: 'upload', connectionId, localRoot: src,
+        remoteRoot: toRemotePath(dst), remotePathStyle: REMOTE_STYLE, overwrite: true,
+      }))['batchId'];
+      const run = async () => expectOk(await call('sftp_batch', { action: 'run', batchId }));
+      const inspect = async (waitMs = 0) => expectOk(await call('job_inspect', { action: 'status', jobId: batchId, waitMs }));
+      const untilDone = async () => {
+        for (let i = 0; i < 20; i++) {
+          const status = await inspect(500);
+          if (status['terminal']) return status;
+        }
+        throw new Error('batch did not finish');
+      };
+      const held = built.manager.acquireChannel(connectionId);
+      const realOpen = built.manager.openTransferSftp.bind(built.manager);
+      let opened = 0;
+      built.manager.openTransferSftp = (...args) => { opened++; return realOpen(...args); };
+      try {
+        await run();
+        assert.equal((await inspect(50))['state'], 'running');
+        const jobs = expectOk(await call('job_inspect', { action: 'list', jobType: 'transfer', activeOnly: false }));
+        assert.equal(jobs['total'], 0);
+        expectOk(await call('job_cancel', { jobId: batchId }));
+        assert.equal((await untilDone())['state'], 'cancelled');
+        assert.equal(held.entry.channelWaiters?.size, 0);
+        await run();
+        const timeout = await untilDone();
+        const counts = timeout['counts'] as Record<string, number>;
+        assert.equal(counts['pending'], 4);
+        assert.equal(counts['interrupted'], 1);
+        assert.match(JSON.stringify(timeout['files']), /TRANSFER_TIMEOUT/);
+        assert.equal(held.entry.channelWaiters?.size, 0);
+        await run();
+        assert.equal((await inspect(50))['state'], 'running');
+        assert.equal(opened, 0);
+      } finally { held.release(); }
+      const done = await untilDone();
+      assert.equal(done['state'], 'completed');
+      assert.equal(opened, 5);
+      for (let i = 0; i < 5; i++) assert.equal(fs.readFileSync(path.join(dst, 'sub', String(i)), 'utf8'), 'file-' + i);
+      const page = async (offset: number) => expectOk(await call('job_inspect', {
+        action: 'diagnostics', targetId: batchId, limit: 1, offset,
+      }));
+      const last = await page(0);
+      assert.equal(last['nextOffset'], 1);
+      assert.match(JSON.stringify(last['events']), /sftp\.batch\.ended/);
+      assert.notDeepEqual((await page(1))['events'], last['events']);
+      assert.equal((await page(100))['count'], 0);
+      assert.ok(!JSON.stringify(last['events']).includes(src));
+      const slot = built.manager.acquireChannel(connectionId);
+      const waiting = built.manager.waitForChannel(connectionId, new AbortController().signal);
+      const disconnected = assert.rejects(waiting, { code: 'CONNECTION_LOST' });
+      await built.manager.disconnect(connectionId);
+      await disconnected;
+      assert.equal(slot.entry.channelWaiters?.size, 0);
+      slot.release();
+    });
+});
+
+test('日志续读支持同大小轮转检测，正常追加可读，极小 length 不能超限返回半个字符', async () => {
+  for (const mode of ['compact', 'full']) {
+    await withLoopback({ SSH_MCP_TOOLSET: mode, SSH_MCP_READ_TEXT_MAX_BYTES: '1024' },
+      async ({ call }, connectionId, dir) => {
+        const log = path.join(dir, 'app.log');
+        const range = (more: Record<string, unknown> = {}) => call('sftp_read_text', {
+          connectionId, remotePath: toRemotePath(log), remotePathStyle: REMOTE_STYLE,
+          mode: 'range', outputFormat: 'structured', ...more,
+        });
+        fs.writeFileSync(log, 'a'.repeat(256) + 'tail');
+        const first = expectOk(await range({ length: 256 }));
+        const resume = { offset: first['nextOffset'], expectedSize: first['fileSize'], expectedAnchor: first['nextAnchor'] };
+        assert.equal(typeof resume.expectedAnchor, 'string');
+        assert.equal(expectOk(await range(resume))['content'], 'tail');
+        fs.renameSync(log, log + '.old');
+        fs.writeFileSync(log, 'b'.repeat(256) + 'next');
+        expectErr(await range(resume), 'SOURCE_CHANGED');
+        expectErr(await range({ ...resume, offset: 257 }), 'INVALID_ARGUMENT');
+        expectErr(await range({ ...resume, expectedAnchor: 'bad' }), 'INVALID_ARGUMENT');
+        const now = expectOk(await range());
+        const endpoint = { offset: now['nextOffset'], expectedAnchor: now['nextAnchor'], expectedSize: now['fileSize'] };
+        assert.equal(expectOk(await range(endpoint))['nextAnchor'], endpoint.expectedAnchor);
+        fs.appendFileSync(log, '😀中文');
+        const appended = expectOk(await range(endpoint));
+        assert.equal(appended['content'], '😀中文');
+        if (mode === 'compact') {
+          expectErr(await range({ ...endpoint, length: 1 }), 'INVALID_ARGUMENT');
+          assert.equal(expectOk(await range({ ...endpoint, length: 4 }))['content'], '😀');
+          assert.equal(expectOk(await range({ length: 1 }))['content'], 'b');
+        }
+      });
+  }
+});
+
+test('四个读者各读完 200 个唯一条目，刷新独立，缓存预算回收与到期可区分', async () => {
+  await withLoopback({ SSH_MCP_DIR_CACHE_MAX_ENTRIES: '401', SSH_MCP_DIR_CACHE_TTL_MS: '2000' },
+    async ({ call, built }, connectionId, dir) => {
+      const folder = path.join(dir, 'pages');
+      fs.mkdirSync(folder);
+      const names = Array.from({ length: 200 }, (_, i) => 'file-' + String(i).padStart(3, '0'));
+      for (const name of names) fs.writeFileSync(path.join(folder, name), '');
+      const list = (pageSize: number, cursor?: unknown, refresh = false) => call('sftp_browse', {
+        connectionId, remotePathStyle: REMOTE_STYLE, remotePath: toRemotePath(folder),
+        action: 'list', pageSize, refresh, ...(cursor ? { cursor } : {}),
+      });
+      const sizes = [11, 13, 17, 20];
+      const pages = (await Promise.all(sizes.map(size => list(size)))).map(expectOk);
+      assert.equal(built.sftp.dirCacheStats().snapshots, 1);
+      fs.writeFileSync(path.join(folder, 'added'), '');
+      assert.equal(expectOk(await list(500, undefined, true))['totalEntries'], 201);
+      assert.equal(built.sftp.dirCacheStats().snapshots, 1);
+      const refreshed = expectOk(await list(20, undefined, true));
+      assert.equal(refreshed['totalEntries'], 201);
+      await Promise.all(pages.map(async (first, index) => {
+        let page = first;
+        const seen = [];
+        do {
+          seen.push(...(page['entries'] as Array<{ name: string }>).map(entry => entry.name));
+          assert.ok(seen.length <= names.length);
+          if (!page['nextCursor']) break;
+          page = expectOk(await list(sizes[index]!, page['nextCursor']));
+        } while (true);
+        assert.deepEqual(seen, names);
+      }));
+      const latest = expectOk(await list(5));
+      assert.equal(built.sftp.dirCacheStats().totalEntries, 401);
+      const evicted = await list(20, refreshed['nextCursor']);
+      expectErr(evicted, 'INVALID_ARGUMENT');
+      assert.match(textOf(evicted), /缓存回收/);
+      const oldPage = expectOk(await list(20, pages[0]!['nextCursor']));
+      assert.equal(oldPage['totalEntries'], 200);
+      await new Promise(resolve => setTimeout(resolve, 2050));
+      const expired = await list(5, latest['nextCursor']);
+      expectErr(expired, 'INVALID_ARGUMENT');
+      assert.match(textOf(expired), /已过期/);
+    });
+});
+
+test('非交互连接仅在相同认证范围内共享握手，首个调用取消不影响其他调用', async () => {
+  await withLoopback({}, async ({ built }, originalId) => {
+    const manager = built.manager;
+    const { host, port, username } = manager.get(originalId);
+    const params = {
+      host, port, username, reuseExisting: true,
+      auth: { type: 'password' as const, passwordEnv: PASSWORD_ENV, allowKeyboardInteractive: false },
+    };
+    const firstSignal = new AbortController();
+    const first = manager.connect(params, firstSignal.signal);
+    const second = manager.connect(params);
+    firstSignal.abort();
+    await assert.rejects(first, { code: 'TRANSFER_CANCELLED' });
+    const shared = await second;
+    assert.notEqual(shared.connectionId, originalId);
+    assert.equal(manager.stateOf(shared.connectionId), 'ready');
+    assert.equal((await manager.connect(params)).connectionId, shared.connectionId);
+    const defaultPolicy = await manager.connect({ ...params, auth: { type: 'password', passwordEnv: PASSWORD_ENV } });
+    assert.equal(defaultPolicy.connectionId, originalId);
+  });
 });

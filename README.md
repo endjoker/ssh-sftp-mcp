@@ -74,7 +74,7 @@ Windows 示例：
 
 ### 1. 建立连接
 
-支持直接传主机或 `~/.ssh/config` 别名；传入 `reuseExisting: true` 可复用同目标且信任有效的就绪会话，避免重复握手或弹窗：
+可传主机或 `~/.ssh/config` 别名。`reuseExisting: true` 会复验已有连接及跳板的信任记录。没有就绪连接时，目标、跳板、认证来源、旧算法选项和超时都相同的并发非交互请求可共享一次握手。各调用可独立取消。交互授权请求分别处理，明文密码不参与复用。
 
 ```jsonc
 // 密钥登录（推荐）
@@ -107,6 +107,8 @@ Windows 示例：
 { "action": "status", "jobId": "t_...", "stdoutAfterOffset": 0, "stderrAfterOffset": 0, "waitMs": 15000 }
 ```
 
+直接使用返回的 `stdout.nextOffset` 和 `stderr.nextOffset` 续读。有积压时可以立即读，无新输出时按提示传 `waitMs`。`summaryOnly: true` 保留未读正文的起点，适合先查状态。SSH 或跳板中断后先查原会话和任务，避免切换认证方式或重复执行。
+
 ### 3. 交互式 PTY Shell（堡垒机 / 交互 CLI）
 
 ```jsonc
@@ -126,6 +128,10 @@ Windows 示例：
 { "direction": "upload", "connectionId": "c_...", "localPath": "C:/work/app.tar.gz", "remotePath": "/tmp/app.tar.gz", "waitMs": 0 }
 { "action": "status", "jobId": "x_...", "waitMs": 15000 }
 ```
+
+持续跟踪日志时，把上次的 `nextOffset`、`fileSize`、`nextAnchor` 分别传给 `mode="range"` 的 `offset`、`expectedSize`、`expectedAnchor`。服务检查文件缩小和续读点前最多 64 字节的变化。收到 `SOURCE_CHANGED` 时请重新取样。两份文件局部内容相同的轮转仍可能漏检。
+
+目录批次等候通道时可以取消。用 `job_inspect(action="status", jobId="b_...", summaryOnly=true)` 查询进度和待确认数量，再用 `onlyFailed=true` 查看待处理文件。容量满时只自动回收已完成且无临时文件的批次。
 
 ## 工具集模式（`SSH_MCP_TOOLSET`）
 

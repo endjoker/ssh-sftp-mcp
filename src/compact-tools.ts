@@ -90,7 +90,7 @@ function formatTransferSummary(status: ReturnType<TransferManager['status']>): s
   ].filter(Boolean).join('\n');
 }
 
-function formatBatchSummary(status: ReturnType<SftpBatches['status']>): string {
+function formatBatchSummary(status: Awaited<ReturnType<SftpBatches['statusAfterUpdate']>>): string {
   const counts = Object.entries(status.counts)
     .filter(([, count]) => count > 0)
     .map(([key, count]) => `${key}=${count}`)
@@ -105,7 +105,8 @@ function buildContinueHint(poll: ReturnType<TaskManager['poll']>, format: z.infe
   const nextBytes = requestedBytes ?? Math.min(MAX_PAGE_BYTES, backlog);
   const sizeHint = requestedBytes !== undefined || nextBytes > DEFAULT_PAGE_BYTES ? `, maxBytes=${nextBytes}` : '';
   const formatHint = format === 'text' ? '' : `, outputFormat="${format}"`;
-  return `\n[continue: job_inspect(action="status", jobId="${poll.taskId}", stdoutAfterOffset=${poll.stdout.nextOffset}, stderrAfterOffset=${poll.stderr.nextOffset}${sizeHint}${formatHint})]`;
+  const waitHint = backlog <= 0 && poll.state === 'running' ? ', waitMs=10000' : '';
+  return `\n[continue: job_inspect(action="status", jobId="${poll.taskId}", stdoutAfterOffset=${poll.stdout.nextOffset}, stderrAfterOffset=${poll.stderr.nextOffset}${sizeHint}${formatHint}${waitHint})]`;
 }
 
 export function compactInstructionsFor(
@@ -200,7 +201,7 @@ export function registerCompactTools(deps: CompactDeps): void {
         connectTimeoutMs: z.number().int().min(1000).max(120000).optional(),
         viaConnectionId: z.string().min(1).optional().describe('Ready jump connectionId (up to 4 hops)'),
         allowLegacyAlgorithms: z.boolean().optional().describe('Opt-in legacy SHA-1/CBC algorithms'),
-        reuseExisting: z.boolean().default(false).describe('Reuse matching ready session if trusted'),
+        reuseExisting: z.boolean().default(false).describe('Reuse a trusted matching session or share an identical non-interactive handshake'),
         connectionId: z.string().min(1).optional().describe('Target connectionId for disconnect'),
         dryRun: z.boolean().default(false).describe('Preview cascade impact without disconnecting'),
         requestId: z.string().regex(/^req_[a-f0-9]{32}$/).optional().describe('Target requestId for cancel_request'),
@@ -209,6 +210,7 @@ export function registerCompactTools(deps: CompactDeps): void {
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     async (args, extra) => {
+      let recoveryUser = args.username;
       try {
         if (args.action === 'cancel_request') {
           const reqId = requireField(args.requestId, 'requestId', 'cancel_request');
@@ -278,6 +280,7 @@ export function registerCompactTools(deps: CompactDeps): void {
         const resolvedHost = aliasCfg?.hostName ?? rawHost;
         const resolvedPort = args.port ?? aliasCfg?.port ?? 22;
         const resolvedUser = args.username ?? aliasCfg?.user;
+        recoveryUser = resolvedUser;
         if (!resolvedUser) {
           throw new AppError('INVALID_ARGUMENT', 'username is required (not provided and not found in ~/.ssh/config)');
         }
@@ -346,7 +349,9 @@ export function registerCompactTools(deps: CompactDeps): void {
         return buildErrorResponse(error, errCtx({
           ...(args.host ? { host: args.host } : {}),
           ...(args.port !== undefined ? { port: args.port } : {}),
-          ...(args.username ? { username: args.username } : {}),
+          username: recoveryUser,
+          viaConnectionId: args.viaConnectionId,
+          allowLegacyAlgorithms: args.allowLegacyAlgorithms,
           ...(args.connectionId ? { connectionId: args.connectionId } : {}),
         }));
       }
@@ -368,7 +373,7 @@ export function registerCompactTools(deps: CompactDeps): void {
         action: z.enum(['status', 'list', 'connections', 'diagnostics']),
         jobId: z.string().min(1).optional().describe('ID prefixed with t_/x_/b_/req_/sh_ (status)'),
         waitMs: z.number().int().min(0).max(30_000).default(0).describe('Long-poll wait ms for action=status'),
-        summaryOnly: z.boolean().default(false).describe('Omit output body (status) or return runtime stats (diagnostics)'),
+        summaryOnly: z.boolean().default(false).describe('Status without consuming output or listing batch files. Diagnostics returns runtime stats.'),
         onlyFailed: z.boolean().default(false).describe('For b_* status: list only failed/interrupted/unknown items'),
         jobType: z.enum(['all', 'task', 'transfer', 'batch', 'shell', 'request']).default('all').describe('Filter for action=list'),
         stdoutAfterOffset: z.number().int().min(0).default(0),
@@ -376,7 +381,7 @@ export function registerCompactTools(deps: CompactDeps): void {
         afterOffset: z.number().int().min(0).default(0).describe('Byte offset for sh_* PTY reads'),
         maxBytes: pageBytes,
         outputFormat,
-        offset: z.number().int().min(0).default(0).describe('Page offset for list or b_* status'),
+        offset: z.number().int().min(0).default(0).describe('Page offset for list, b_* or diagnostics (newest first)'),
         limit: z.number().int().min(1).max(200).default(20),
         activeOnly: z.boolean().default(true).describe('For action=list: return only active jobs'),
         includeAliases: z.boolean().default(true).describe('For connections: include ~/.ssh/config aliases'),
@@ -409,7 +414,7 @@ export function registerCompactTools(deps: CompactDeps): void {
         if (args.action === 'diagnostics') {
           if (args.summaryOnly) {
             const summary = buildDiagnosticsSummary({
-              config, manager, tasks, shells, transfers, sftp, commandBatches, outputBudget, diagnostics, startedAtMs,
+              config, manager, tasks, shells, transfers, sftp, batches, commandBatches, outputBudget, diagnostics, startedAtMs,
             });
             const c = summary['connections'] as Record<string, number>;
             const t = summary['tasks'] as Record<string, number>;
@@ -436,9 +441,9 @@ export function registerCompactTools(deps: CompactDeps): void {
             ...(connectionId !== undefined ? { connectionId } : {}),
             ...(args.level !== undefined ? { level: args.level } : {}),
           };
-          const events = diagnostics.recent(args.limit, filter);
+          const { events, nextOffset, total } = diagnostics.page(args.limit, args.offset, filter);
           const lines = events.map((e) => `${e.ts} ${e.level} ${e.event} ${JSON.stringify(e.fields)}`);
-          return okResult({ events, count: events.length }, lines.join('\n') || 'No matching diagnostic events');
+          return okResult({ events, count: events.length, nextOffset, total }, lines.join('\n') || 'No matching diagnostic events');
         }
 
         if (args.action === 'list') {
@@ -512,26 +517,22 @@ export function registerCompactTools(deps: CompactDeps): void {
         }
 
         if (jobId.startsWith('sh_')) {
-          if (args.waitMs > 0) {
-            await shells.waitForUpdate(jobId, args.afterOffset, args.waitMs, extra.signal);
-          }
-          const result = shells.read(jobId, args.afterOffset, args.maxBytes ?? DEFAULT_PAGE_BYTES);
+          const result = await shells.readAfterUpdate(jobId, args.afterOffset, args.maxBytes ?? DEFAULT_PAGE_BYTES,
+            args.waitMs, extra.signal, args.summaryOnly);
           const semantics = shellUnifiedSemantics(result);
           const { output, ...metadata } = result;
           const lostWarn = formatDataLostWarning('pty output', result, result.endOffset);
           const meta = `[shellId=${result.shellId} state=${result.state} outcome=${semantics.outcome} next=${result.nextOffset}${result.eof ? ' eof' : ''}${result.dataLost ? ` droppedBytes=${result.droppedBytes}` : ''}]`;
           if (args.summaryOnly) {
-            return okResult({ ...metadata, ...semantics }, [lostWarn, meta].filter(Boolean).join('\n'));
+            return okResult({ ...metadata, ...semantics }, [lostWarn, meta + ' [summary only, output not consumed]'].filter(Boolean).join('\n'));
           }
           const bodyParts = [lostWarn, args.outputFormat === 'structured' ? '' : output, meta].filter(Boolean);
           return okResult(args.outputFormat === 'text' ? { ...metadata, ...semantics } : { ...result, ...semantics }, bodyParts.join('\n'));
         }
 
         if (jobId.startsWith('t_')) {
-          if (args.waitMs > 0) {
-            await tasks.waitForUpdate(jobId, args.stdoutAfterOffset, args.stderrAfterOffset, args.waitMs, extra.signal);
-          }
-          const result = tasks.poll(jobId, args.stdoutAfterOffset, args.stderrAfterOffset, args.maxBytes ?? DEFAULT_PAGE_BYTES);
+          const result = await tasks.pollAfterUpdate(jobId, args.stdoutAfterOffset, args.stderrAfterOffset,
+            args.maxBytes ?? DEFAULT_PAGE_BYTES, args.waitMs, extra.signal, args.summaryOnly);
           const semantics = taskUnifiedSemantics(result);
           const warnings = [
             formatDataLostWarning('stdout', result.stdout, result.buffer.stdout.endOffset),
@@ -542,7 +543,8 @@ export function registerCompactTools(deps: CompactDeps): void {
             `stdout=${result.stdout.fromOffset}..${result.stdout.nextOffset}${result.stdout.eof ? '(eof)' : ''} ` +
             `stderr=${result.stderr.fromOffset}..${result.stderr.nextOffset}${result.stderr.eof ? '(eof)' : ''}` +
             `${result.outputComplete ? '' : ' outputComplete=false'}]` +
-            `${result.note ? ` ${result.note}` : ''}${buildContinueHint(result, args.outputFormat, args.maxBytes)}`;
+            `${result.note ? ` ${result.note}` : ''}${args.summaryOnly ? ' [summary only, output not consumed]' : ''}` +
+            buildContinueHint(result, args.outputFormat, args.maxBytes);
           if (args.summaryOnly) {
             const { text: _o, ...stdoutMeta } = result.stdout;
             const { text: _e, ...stderrMeta } = result.stderr;
@@ -563,19 +565,13 @@ export function registerCompactTools(deps: CompactDeps): void {
         }
 
         if (jobId.startsWith('x_')) {
-          if (args.waitMs > 0) {
-            await transfers.waitForUpdate(jobId, args.waitMs, extra.signal);
-          }
-          const status = transfers.status(jobId);
+          const status = await transfers.statusAfterUpdate(jobId, args.waitMs, extra.signal);
           const semantics = transferUnifiedSemantics(status);
           return okResult({ ...status, ...semantics }, formatTransferSummary(status));
         }
 
         if (jobId.startsWith('b_')) {
-          if (args.waitMs > 0) {
-            await batches.waitForUpdate(jobId, args.waitMs, extra.signal);
-          }
-          const status = batches.status(jobId, args.offset, args.limit, args.onlyFailed);
+          const status = await batches.statusAfterUpdate(jobId, args, extra.signal);
           return okResult({ ...status }, formatBatchSummary(status));
         }
 
@@ -643,7 +639,7 @@ export function registerCompactTools(deps: CompactDeps): void {
       title: 'Read remote text or log slice',
       description:
         'Reads a UTF-8 character-aligned slice (mode="tail" or "range") from a remote regular file; refuses symlinks. ' +
-        'Pass expectedSize on subsequent range reads to detect log rotation.',
+        'Use length>=4 for UTF-8. Resume range with offset=nextOffset, expectedSize=fileSize (shrink) and expectedAnchor=nextAnchor (best-effort rotation check).',
       inputSchema: {
         connectionId: z.string().min(1),
         remotePath: z.string().min(1),
@@ -651,6 +647,7 @@ export function registerCompactTools(deps: CompactDeps): void {
         offset: z.number().int().min(0).default(0),
         length: z.number().int().min(1).max(config.readTextMaxBytes).default(Math.min(65_536, config.readTextMaxBytes)),
         expectedSize: z.number().int().min(0).optional(),
+        expectedAnchor: z.string().max(64).optional(),
         remotePathStyle,
         outputFormat,
       },
@@ -667,6 +664,7 @@ export function registerCompactTools(deps: CompactDeps): void {
             offset: args.offset,
             length: args.length,
             ...(args.expectedSize !== undefined ? { expectedSize: args.expectedSize } : {}),
+            ...(args.expectedAnchor !== undefined ? { expectedAnchor: args.expectedAnchor } : {}),
           },
           extra.signal,
         );
@@ -714,26 +712,13 @@ export function registerCompactTools(deps: CompactDeps): void {
     async (args, extra) => {
       try {
         const effectiveTimeout = resolveTimeoutMs(args.timeoutMs, config.bgTaskTimeoutMs, config.maxExecTimeoutMs, 'timeoutMs');
-        const task = await tasks.start(args.connectionId, args.command, effectiveTimeout, extra.signal, {
+        const poll = await tasks.startAndPoll(args.connectionId, args.command, effectiveTimeout, extra.signal, {
           retryPolicy: args.retryPolicy,
           ...(args.stdin !== undefined ? { stdin: args.stdin } : {}),
           ...(args.stdinEnv !== undefined ? { stdinEnv: args.stdinEnv } : {}),
           ...(args.stdinAppendNewline !== undefined ? { stdinAppendNewline: args.stdinAppendNewline } : {}),
-        });
-        if (args.waitMs > 0) {
-          await tasks.wait(task.taskId, Math.min(args.waitMs, effectiveTimeout), extra.signal);
-        }
-        // The pending call owns the channel until it returns the taskId to the client.
-        if (extra.signal.aborted) {
-          await tasks.cancel(task.taskId);
-          throw new AppError('TRANSFER_CANCELLED', '客户端已取消命令调用；已请求关闭执行通道。');
-        }
-        const poll = tasks.poll(task.taskId, 0, 0, args.maxBytes ?? DEFAULT_PAGE_BYTES);
+        }, args.waitMs, args.maxBytes ?? DEFAULT_PAGE_BYTES);
         const semantics = taskUnifiedSemantics(poll);
-        const completedAll = poll.state !== 'running' && poll.stdout.eof && poll.stderr.eof;
-        if (completedAll) {
-          tasks.markEphemeral(task.taskId);
-        }
         const continueHint = buildContinueHint(poll, args.outputFormat, args.maxBytes);
         const warnings = [
           formatDataLostWarning('stdout', poll.stdout, poll.buffer.stdout.endOffset),
@@ -909,15 +894,14 @@ export function registerCompactTools(deps: CompactDeps): void {
           });
 
           if (waitOutcome === 'aborted') {
-            transfers.cancel(job.status.transferId);
+            job.cancel();
             // 给清理逻辑一个极短窗口落盘终态，避免同步错误快照与后续 status 查询状态不一致。
             await Promise.race([
               job.completion.catch(() => undefined),
               new Promise((resolve) => setTimeout(resolve, 150)),
             ]);
             return buildSyncTransferErrorResponse(
-              transfers,
-              job.status.transferId,
+              job.snapshot(),
               new AppError('TRANSFER_CANCELLED', 'Client cancelled sftp_transfer request'),
               errCtx({ connectionId: args.connectionId }),
             );
@@ -940,15 +924,14 @@ export function registerCompactTools(deps: CompactDeps): void {
               );
             } catch (error) {
               return buildSyncTransferErrorResponse(
-                transfers,
-                job.status.transferId,
+                job.snapshot(),
                 error,
                 errCtx({ connectionId: args.connectionId }),
               );
             }
           }
         }
-        const status = transfers.status(job.status.transferId);
+        const status = job.snapshot();
         return okResult({ ...status, ...transferUnifiedSemantics(status) }, formatTransferSummary(status));
       } catch (error) {
         return buildErrorResponse(error, errCtx({ connectionId: args.connectionId }));

@@ -5,9 +5,33 @@
 
 import { Transform, type TransformCallback } from 'node:stream';
 
+/** A notification does not reserve capacity. Callers recheck before claiming a slot. */
+export class Availability {
+  private readonly waiters = new Set<() => void>();
+
+  get size(): number { return this.waiters.size; }
+
+  wait(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    return new Promise<void>((resolve) => {
+      const wake = () => {
+        this.waiters.delete(wake);
+        signal.removeEventListener('abort', wake);
+        resolve();
+      };
+      this.waiters.add(wake);
+      signal.addEventListener('abort', wake, { once: true });
+    }).then(() => signal.throwIfAborted());
+  }
+
+  notify(): void {
+    for (const wake of this.waiters) wake();
+  }
+}
+
 export class Semaphore {
   private active = 0;
-  private readonly waiters: Array<() => void> = [];
+  private readonly available = new Availability();
 
   constructor(
     private readonly limit: number,
@@ -18,21 +42,18 @@ export class Semaphore {
     return this.active;
   }
 
-  async acquire(): Promise<() => void> {
-    if (this.active >= this.limit) {
-      await new Promise<void>((resolve) => {
-        this.waiters.push(resolve);
-      });
+  async waitForSlot(signal: AbortSignal): Promise<void> {
+    while (this.active >= this.limit) await this.available.wait(signal);
+    signal.throwIfAborted();
+  }
+
+  async acquire(signal = new AbortController().signal): Promise<() => void> {
+    for (;;) {
+      signal.throwIfAborted();
+      const release = this.tryAcquire();
+      if (release) return release;
+      await this.available.wait(signal);
     }
-    this.active += 1;
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      this.active -= 1;
-      const next = this.waiters.shift();
-      if (next) next();
-    };
   }
 
   /** 非阻塞获取；用于“直接报错”而不是排队的场景。 */
@@ -44,13 +65,12 @@ export class Semaphore {
       if (released) return;
       released = true;
       this.active -= 1;
-      const next = this.waiters.shift();
-      if (next) next();
+      this.available.notify();
     };
   }
 
   snapshot(): { label: string; limit: number; active: number; waiting: number } {
-    return { label: this.label, limit: this.limit, active: this.active, waiting: this.waiters.length };
+    return { label: this.label, limit: this.limit, active: this.active, waiting: this.available.size };
   }
 }
 

@@ -26,7 +26,7 @@ export function interactivePasswordHint(config: Config, desktopPromptAvailable?:
   const tool = config.toolset === 'full'
     ? 'ssh_connect(auth={"type":"interactivePassword"})'
     : 'ssh_connection(action="connect", auth={"type":"interactivePassword"})';
-  return `若要用密码登录，保留主机、端口和账号，调用 ${tool}。首次连接在本机窗口核验指纹，再输入密码。`;
+  return `若要用密码登录，保留主机、端口、账号和原跳板（viaConnectionId），调用 ${tool}。首次连接在本机窗口核验指纹，再输入密码。`;
 }
 
 export function takePlaintextPassword(auth: { password: string }, config: Config): Buffer {

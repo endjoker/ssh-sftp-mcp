@@ -83,7 +83,7 @@ interface Task {
   state: TaskState;
   createdAt: number;
   updatedAt: number;
-  lastAccessedAt: number;
+  lastUse: number;
   endedAt: number | null;
   exitCode: number | null;
   signal: string | null;
@@ -108,6 +108,11 @@ interface Task {
 const EPHEMERAL_TASK_TTL_MS = 5_000;
 const MAX_EPHEMERAL_TASKS = 32;
 
+function oldestHistoryFirst(a: Task, b: Task): number {
+  if (Boolean(a.ephemeral) !== Boolean(b.ephemeral)) return a.ephemeral ? -1 : 1;
+  return a.lastUse - b.lastUse;
+}
+
 const FINISHED_STATES = new Set<TaskState>([
   'channel_closed',
   'completed',
@@ -121,6 +126,8 @@ export class TaskManager {
   private readonly unsubscribe: () => void;
   private readonly outputBudget: OutputBufferBudget;
   private pendingTasks = 0;
+  // Completion counts as a fresh use. A sequence also orders same-millisecond events.
+  private useSequence = 0;
   private shutdownFlag = false;
 
   constructor(
@@ -170,6 +177,29 @@ export class TaskManager {
     signal?: AbortSignal,
     options: StartTaskOptions = {},
   ): Promise<TaskSummary> {
+    return this.summary(await this.startTask(connectionId, command, timeoutMs, signal, options));
+  }
+
+  /** Keep a direct reference until the first reply, even if history rotates during the wait. */
+  async startAndPoll(
+    connectionId: string, command: string, timeoutMs: number, signal: AbortSignal,
+    options: StartTaskOptions, waitMs: number, maxBytes: number,
+  ): Promise<TaskPollResult> {
+    const task = await this.startTask(connectionId, command, timeoutMs, signal, options);
+    if (waitMs > 0) await this.wait(task, Math.min(waitMs, timeoutMs), signal);
+    if (signal.aborted) {
+      await this.cancelTask(task);
+      throw new AppError('TRANSFER_CANCELLED', '客户端已取消命令调用；已请求关闭执行通道。');
+    }
+    const result = this.readTask(task, 0, 0, maxBytes);
+    if (result.stdout.eof && result.stderr.eof) this.markEphemeral(task.id);
+    return result;
+  }
+
+  private async startTask(
+    connectionId: string, command: string, timeoutMs: number, signal: AbortSignal | undefined,
+    options: StartTaskOptions,
+  ): Promise<Task> {
     if (this.shutdownFlag) {
       throw new AppError('INTERNAL_ERROR', '服务正在关闭，不再接受新任务');
     }
@@ -204,14 +234,14 @@ export class TaskManager {
       const id = `t_${crypto.randomBytes(16).toString('hex')}`;
       const now = Date.now();
 
-        const perStreamCap = Math.min(this.config.taskOutputBufferBytes, this.config.totalOutputBufferBytes);
-        const task: Task = {
+      const perStreamCap = Math.min(this.config.taskOutputBufferBytes, this.config.totalOutputBufferBytes);
+      const task: Task = {
         id,
         connectionId,
         state: 'running',
         createdAt: now,
         updatedAt: now,
-        lastAccessedAt: now,
+        lastUse: ++this.useSequence,
         endedAt: null,
         exitCode: null,
         signal: null,
@@ -284,7 +314,7 @@ export class TaskManager {
       task.lifetimeTimer.unref?.();
 
       this.logger.info('ssh.task.started', { task: id.slice(0, 10), connection: connectionId.slice(0, 10) });
-      return this.summary(task);
+      return task;
     } catch (error) {
       stdinBuffer?.fill(0);
       throw error;
@@ -327,6 +357,7 @@ export class TaskManager {
 
     task.endedAt = Date.now();
     task.updatedAt = task.endedAt;
+    task.lastUse = ++this.useSequence;
     for (const listener of [...task.listeners]) listener();
 
     this.logger.info('ssh.task.finished', {
@@ -360,10 +391,22 @@ export class TaskManager {
   }
 
   poll(taskId: string, stdoutAfterOffset: number, stderrAfterOffset: number, maxBytes: number): TaskPollResult {
+    return this.readTask(this.get(taskId), stdoutAfterOffset, stderrAfterOffset, maxBytes);
+  }
+
+  async pollAfterUpdate(
+    taskId: string, stdoutAfterOffset: number, stderrAfterOffset: number, maxBytes: number,
+    waitMs: number, signal?: AbortSignal, summaryOnly = false,
+  ): Promise<TaskPollResult> {
     const task = this.get(taskId);
-    task.lastAccessedAt = Date.now();
-    const stdout = task.stdout.slice(stdoutAfterOffset, maxBytes);
-    const stderr = task.stderr.slice(stderrAfterOffset, maxBytes);
+    if (waitMs > 0) await this.waitForUpdate(task, stdoutAfterOffset, stderrAfterOffset, waitMs, signal);
+    return this.readTask(task, stdoutAfterOffset, stderrAfterOffset, maxBytes, summaryOnly);
+  }
+
+  private readTask(task: Task, stdoutAfterOffset: number, stderrAfterOffset: number, maxBytes: number, summaryOnly = false): TaskPollResult {
+    task.lastUse = ++this.useSequence;
+    const stdout = task.stdout.slice(stdoutAfterOffset, maxBytes, summaryOnly);
+    const stderr = task.stderr.slice(stderrAfterOffset, maxBytes, summaryOnly);
     const finished = FINISHED_STATES.has(task.state);
     const stdoutEof = finished && stdout.nextOffset >= task.stdout.endOffset;
     const stderrEof = finished && stderr.nextOffset >= task.stderr.endOffset;
@@ -382,14 +425,13 @@ export class TaskManager {
   }
 
   /** 事件驱动长轮询：有新输出、数据淘汰或状态终结时立即唤醒；客户端取消只解除监听，不取消后台任务。 */
-  async waitForUpdate(
-    taskId: string,
+  private async waitForUpdate(
+    task: Task,
     stdoutAfterOffset: number,
     stderrAfterOffset: number,
     waitMs: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const task = this.get(taskId);
     if (waitMs <= 0) return;
     const hasUpdate = (): boolean =>
       FINISHED_STATES.has(task.state) ||
@@ -470,10 +512,7 @@ export class TaskManager {
     }
     if (finished.length <= this.config.maxRetainedTasks) return;
     // 优先淘汰 ephemeral 短任务，其次按最久未访问/最早结束淘汰。
-    finished.sort((a, b) => {
-      if (Boolean(a.ephemeral) !== Boolean(b.ephemeral)) return a.ephemeral ? -1 : 1;
-      return (a.lastAccessedAt || a.endedAt || a.updatedAt) - (b.lastAccessedAt || b.endedAt || b.updatedAt);
-    });
+    finished.sort(oldestHistoryFirst);
     const excess = finished.length - this.config.maxRetainedTasks;
     for (let i = 0; i < excess; i += 1) {
       this.deleteTask(finished[i]!);
@@ -486,10 +525,7 @@ export class TaskManager {
     for (const task of this.tasks.values()) {
       if (FINISHED_STATES.has(task.state) && task.id !== protectId) finished.push(task);
     }
-    finished.sort((a, b) => {
-      if (Boolean(a.ephemeral) !== Boolean(b.ephemeral)) return a.ephemeral ? -1 : 1;
-      return (a.lastAccessedAt || a.endedAt || a.updatedAt) - (b.lastAccessedAt || b.endedAt || b.updatedAt);
-    });
+    finished.sort(oldestHistoryFirst);
     let freed = 0;
     for (const victim of finished) {
       if (freed >= bytesToFree) break;
@@ -524,7 +560,10 @@ export class TaskManager {
   }
 
   async cancel(taskId: string): Promise<TaskSummary & { channelCloseConfirmed: boolean }> {
-    const task = this.get(taskId);
+    return this.cancelTask(this.get(taskId));
+  }
+
+  private async cancelTask(task: Task): Promise<TaskSummary & { channelCloseConfirmed: boolean }> {
     if (!task.closed) {
       task.cancelRequested = true;
       task.state = 'cancel_requested';
@@ -536,8 +575,7 @@ export class TaskManager {
     return { ...this.summary(task), channelCloseConfirmed: task.closeConfirmed };
   }
 
-  async wait(taskId: string, waitMs: number, signal?: AbortSignal): Promise<boolean> {
-    const task = this.get(taskId);
+  private async wait(task: Task, waitMs: number, signal?: AbortSignal): Promise<boolean> {
     if (FINISHED_STATES.has(task.state) || !task.completion) return true;
     if (waitMs <= 0) return false;
     const completion = task.completion;
@@ -563,7 +601,7 @@ export class TaskManager {
     return FINISHED_STATES.has(task.state);
   }
 
-  markEphemeral(taskId: string): void {
+  private markEphemeral(taskId: string): void {
     const task = this.tasks.get(taskId);
     if (!task || !FINISHED_STATES.has(task.state)) return;
     task.ephemeral = true;

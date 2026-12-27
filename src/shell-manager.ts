@@ -513,9 +513,20 @@ export class ShellManager {
   }
 
   read(shellId: string, afterOffset: number, maxBytes: number): ShellReadResult {
+    return this.readSession(this.get(shellId), afterOffset, maxBytes, false);
+  }
+
+  async readAfterUpdate(
+    shellId: string, afterOffset: number, maxBytes: number, waitMs: number, signal?: AbortSignal, summaryOnly = false,
+  ): Promise<ShellReadResult> {
     const shell = this.get(shellId);
-    const slice = shell.buffer.slice(afterOffset, maxBytes);
-    const finished = shell.state !== 'running';
+    if (waitMs > 0) await this.waitForUpdate(shell, afterOffset, waitMs, signal);
+    return this.readSession(shell, afterOffset, maxBytes, summaryOnly);
+  }
+
+  private readSession(shell: ShellSession, afterOffset: number, maxBytes: number, summaryOnly: boolean): ShellReadResult {
+    const slice = shell.buffer.slice(afterOffset, maxBytes, summaryOnly);
+    const finished = shell.state === 'closed' || shell.state === 'lost';
     const eof = finished && slice.nextOffset >= shell.buffer.endOffset;
     const outputComplete = !slice.dataLost && !slice.truncatedInSlice && shell.state !== 'lost';
     return {
@@ -553,16 +564,15 @@ export class ShellManager {
     };
   }
 
-  async waitForUpdate(
-    shellId: string,
+  private async waitForUpdate(
+    shell: ShellSession,
     afterOffset: number,
     waitMs: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const shell = this.get(shellId);
     if (waitMs <= 0) return;
     const hasUpdate = (): boolean =>
-      shell.state !== 'running' ||
+      shell.state === 'closed' || shell.state === 'lost' ||
       shell.buffer.endOffset > afterOffset ||
       shell.buffer.startOffset > afterOffset;
     if (hasUpdate() || signal?.aborted) return;

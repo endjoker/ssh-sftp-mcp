@@ -1,9 +1,9 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import type { Config } from './config.js';
 import type { ConnectionEntry, ConnectionManager } from './connection-manager.js';
 import { AppError, toToolError } from './errors.js';
+import type { Logger } from './logger.js';
 import { assertRemotePathAllowed } from './policy.js';
 import { assertLocalPathAllowed, normalizeLocalPath } from './safe-path.js';
 import {
@@ -116,17 +116,15 @@ export class SftpBatches {
     private readonly connections: ConnectionManager,
     private readonly sftp: SftpService,
     private readonly transfers: TransferManager,
+    private readonly logger?: Logger,
   ) {}
 
   async plan(input: BatchOptions, requestSignal: AbortSignal) {
     this.prune();
     if (this.stopping) throw new AppError('TRANSFER_CANCELLED', 'Server is shutting down');
-    if (this.batches.size + this.planning >= MAX_BATCHES) {
-      this.evictOldestCleanFinished();
-    }
-    if (this.batches.size + this.planning >= MAX_BATCHES) {
-      throw new AppError('LIMIT_EXCEEDED', 'Batch limit reached. Discard an old batch to free space.');
-    }
+    // Reserve capacity without deleting a valid manifest for an invalid or cancelled plan.
+    if (this.batches.size + this.planning >= MAX_BATCHES &&
+        this.planning + this.batches.size - this.evictable().length >= MAX_BATCHES) throw this.capacityError();
     const identity = endpoint(this.connections.get(input.connectionId));
     const options = {
       ...input,
@@ -149,7 +147,15 @@ export class SftpBatches {
         await assertRemoteRealPathAllowed(sftp, options.remoteRoot, this.config.remoteRoots, options.remotePathStyle, signal);
         await this.scan(batch, remote, signal);
       });
+      requestSignal.throwIfAborted();
+      if (this.stopping) throw new AppError('TRANSFER_CANCELLED', 'Server is shutting down');
+      if (this.batches.size >= MAX_BATCHES) {
+        const victim = this.evictable().sort((a, b) => a.touched - b.touched)[0];
+        if (!victim) throw this.capacityError();
+        this.batches.delete(victim.id);
+      }
       this.batches.set(batch.id, batch);
+      this.logger?.info('sftp.batch.planned', { batchId: batch.id, connection: options.connectionId, direction: options.direction });
       return this.status(batch.id, 0, 20);
     } finally { this.planning -= 1; }
   }
@@ -270,7 +276,7 @@ export class SftpBatches {
         return true;
       })
       .reverse()
-      .map((batch) => this.status(batch.id, 0, 0));
+      .map((batch) => this.describe(batch, 0, 0, false));
   }
 
   activeCountFor(connectionId: string): number {
@@ -283,8 +289,7 @@ export class SftpBatches {
     return count;
   }
 
-  async waitForUpdate(batchId: string, waitMs: number, signal?: AbortSignal): Promise<void> {
-    const batch = this.get(batchId);
+  private async waitForUpdate(batch: Batch, waitMs: number, signal?: AbortSignal): Promise<void> {
     if (waitMs <= 0 || !batch.controller || signal?.aborted) return;
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -405,6 +410,7 @@ export class SftpBatches {
     batch.touched = now;
     const controller = new AbortController();
     batch.controller = controller;
+    this.logger?.info('sftp.batch.started', { batchId: batch.id, connection: nextConnection, retry });
     batch.completion = this.run(batch, items, restart, controller.signal, confirmedUnknown);
     return this.status(id, 0, 10);
   }
@@ -658,10 +664,11 @@ export class SftpBatches {
         }
         let job: ReturnType<TransferManager['start']> | undefined;
         let progress: Parameters<SftpService['transfer']>[2] | undefined;
+        const queueSignal = AbortSignal.any([signal, AbortSignal.timeout(this.config.transferTimeoutMs)]);
         try {
-          const waitUntil = Date.now() + this.config.transferTimeoutMs + 30_000;
           while (!job) {
-            signal.throwIfAborted();
+            await this.connections.waitForChannel(batch.options.connectionId, queueSignal);
+            queueSignal.throwIfAborted();
             this.checkIdentity(batch, batch.options.connectionId);
             try {
               const effectiveOverwrite = batch.options.overwrite || confirmedOverwrite;
@@ -669,7 +676,6 @@ export class SftpBatches {
               job = this.transfers.start(batch.options.connectionId, batch.options.direction, async (current, fileSignal, abort) => {
                 progress = current;
                 if (restart) await this.removePartial(batch, item, fileSignal);
-                await this.prepareParents(batch, item, fileSignal);
                 const { options } = batch;
                 const localPath = localBatchFs.join(options.localRoot, ...item.parts);
                 const remotePath = options.remoteRoot.replace(/\/$/, '') + '/' + item.relativePath;
@@ -677,6 +683,7 @@ export class SftpBatches {
                   connectionId: options.connectionId, localPath, remotePath, overwrite: effectiveOverwrite,
                   verifyAfterWrite: options.verifyAfterWrite, allowNonAtomicNoOverwrite: effectiveOverwrite ? false : options.allowNonAtomicNoOverwrite,
                   remotePathStyle: options.remotePathStyle, sourceVersion: item.version, checkpoint: item.checkpoint,
+                  prepareParents: (sftp, prepareSignal) => this.prepareParents(batch, item, sftp, prepareSignal),
                   ...(expectedDigest !== undefined ? {
                     beforePublishCheck: async (sftp, publishSignal) => {
                       const live = await this.verifyUnknownWithHandle(
@@ -700,8 +707,8 @@ export class SftpBatches {
                 }, current, fileSignal, abort);
               });
             } catch (error) {
-              if (!(error instanceof AppError) || error.code !== 'LIMIT_EXCEEDED' || Date.now() >= waitUntil) throw error;
-              await delay(100, undefined, { signal });
+              if (!(error instanceof AppError) || error.code !== 'LIMIT_EXCEEDED') throw error;
+              await this.transfers.waitForSlot(queueSignal);
             }
           }
           item.state = 'running';
@@ -714,7 +721,9 @@ export class SftpBatches {
           item.state = 'completed';
         } catch (error) {
           if (signal.aborted && !job) break;
-          item.error = toToolError(error);
+          item.error = toToolError(!job && queueSignal.aborted
+            ? new AppError('TRANSFER_TIMEOUT', '等待批次传输名额或 SSH 通道超时，请在资源释放后重试批次')
+            : error);
           if (progress?.computedSha256) item.expectedSha256 = progress.computedSha256;
           if (progress?.targetState === 'unknown' || progress?.targetState === 'published' || wasUnknown) {
             item.state = 'unknown';
@@ -724,7 +733,7 @@ export class SftpBatches {
           } else if (signal.aborted || item.checkpoint.partial || ['TRANSFER_CANCELLED', 'TRANSFER_TIMEOUT', 'CONNECTION_LOST'].includes(item.error.code)) {
             item.state = 'interrupted';
           } else item.state = 'failed';
-          if (['CONNECTION_LOST', 'CONNECTION_NOT_FOUND'].includes(item.error.code)) break;
+          if (!job || ['CONNECTION_LOST', 'CONNECTION_NOT_FOUND'].includes(item.error.code)) break;
         } finally {
           delete batch.activeTransferId;
           this.notifyBatch(batch);
@@ -738,17 +747,22 @@ export class SftpBatches {
       batch.touched = now;
       delete batch.controller;
       delete batch.completion;
+      const fields = { batchId: batch.id, connection: batch.options.connectionId, state: batch.state, durationMs: now - batch.runStartedAt! };
+      if (batch.state === 'completed') this.logger?.info('sftp.batch.ended', fields);
+      else this.logger?.warn('sftp.batch.ended', fields);
       this.notifyBatch(batch);
     }
   }
 
-  private async prepareParents(batch: Batch, item: BatchItem, requestSignal: AbortSignal) {
+  private async prepareParents(batch: Batch, item: BatchItem, sftp: import('ssh2').SFTPWrapper, requestSignal: AbortSignal) {
     const { options } = batch;
     const parent = item.parts.slice(0, -1);
     const localParent = parent.length === 0 ? options.localRoot : localBatchFs.join(options.localRoot, ...parent);
     assertLocalPathAllowed(options.localRoot, this.config.localRoots);
     assertLocalPathAllowed(localParent, this.config.localRoots);
-    await this.withRemote(options.connectionId, requestSignal, async (remote, signal, sftp) => {
+    const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(PLAN_TIMEOUT_MS)]);
+    const remote = remoteBatchFs(sftp, signal);
+    try {
       const remoteParent = parent.length === 0 ? options.remoteRoot : remote.join(options.remoteRoot, ...parent);
       await assertRemoteRealPathAllowed(sftp, options.remoteRoot, this.config.remoteRoots, options.remotePathStyle, signal);
       await assertRemoteRealPathAllowed(sftp, remoteParent, this.config.remoteRoots, options.remotePathStyle, signal);
@@ -759,11 +773,46 @@ export class SftpBatches {
         if (!(await directoryChain(remote, options.remoteRoot, parent))) throw new AppError('SOURCE_CHANGED', 'Batch source parent changed');
         await directoryChain(localBatchFs, options.localRoot, parent, true);
       }
-    });
+      signal.throwIfAborted();
+    } catch (error) {
+      if (signal.reason?.name === 'TimeoutError') throw new AppError('TRANSFER_TIMEOUT', 'Batch directory operation timed out');
+      throw error;
+    }
   }
 
   status(id: string, offset: number, pageSize: number, onlyFailed = false) {
     const batch = this.get(id);
+    batch.touched = Date.now();
+    return this.describe(batch, offset, pageSize, onlyFailed);
+  }
+
+  async statusAfterUpdate(
+    id: string,
+    options: { waitMs: number; summaryOnly: boolean; offset: number; limit: number; onlyFailed: boolean },
+    signal?: AbortSignal,
+  ) {
+    const batch = this.get(id);
+    if (options.waitMs > 0) await this.waitForUpdate(batch, options.waitMs, signal);
+    batch.touched = Date.now();
+    if (!options.summaryOnly) return this.describe(batch, options.offset, options.limit, options.onlyFailed);
+    const { files: _files, nextOffset: _nextOffset, ...summary } = this.describe(batch, 0, 0, false);
+    const pendingConfirmations = batch.items.reduce((count, item) =>
+      count + Number(item.state === 'unknown' && item.unknownVerification?.consumed === false), 0);
+    return { ...summary, pendingConfirmations, needsConfirmation: pendingConfirmations > 0 };
+  }
+
+  stats() {
+    this.prune();
+    let active = 0;
+    let unresolved = 0;
+    for (const batch of this.batches.values()) {
+      if (batch.controller) active += 1;
+      if (batch.items.some(item => item.state === 'unknown')) unresolved += 1;
+    }
+    return { active, unresolved, planning: this.planning, retained: this.batches.size, max: MAX_BATCHES };
+  }
+
+  private describe(batch: Batch, offset: number, pageSize: number, onlyFailed: boolean) {
     const counts: Record<ItemState, number> = { pending: 0, running: 0, completed: 0, skipped: 0, failed: 0, interrupted: 0, unknown: 0 };
     let totalBytes = 0;
     let hasSafeRetryableItem = false;
@@ -797,12 +846,12 @@ export class SftpBatches {
       : batch.items;
     const page = filtered.slice(offset, offset + pageSize);
     return {
-      batchId: id, connectionId: batch.options.connectionId, state: batch.state, ...semantics,
+      batchId: batch.id, connectionId: batch.options.connectionId, state: batch.state, ...semantics,
       direction: batch.options.direction,
       localRoot: batch.options.localRoot, remoteRoot: batch.options.remoteRoot, overwrite: batch.options.overwrite,
       ignored: batch.ignored, totalFiles: batch.items.length, totalBytes, counts,
       activeTransferId: batch.activeTransferId ?? null,
-      nextOffset: offset + pageSize < filtered.length ? offset + pageSize : null,
+      nextOffset: pageSize > 0 && offset + pageSize < filtered.length ? offset + pageSize : null,
       files: page.map((item) => ({
         relativePath: item.relativePath, size: item.version.size,
         mtime: new Date(item.version.mtime * (item.version.localIdentity ? 1 : 1_000)).toISOString(),
@@ -916,7 +965,7 @@ export class SftpBatches {
   ): Promise<T> {
     const channel = new AbortController();
     const signal = AbortSignal.any([requestSignal, channel.signal, AbortSignal.timeout(timeoutMs)]);
-    const { sftp, close } = await this.connections.openTransferSftp(connectionId, signal);
+    const { sftp, close } = await this.connections.openTransferSftp(connectionId, signal, true);
     const onClose = () => channel.abort(new AppError('CONNECTION_LOST', 'Batch SFTP channel closed'));
     sftp.once('close', onClose);
     sftp.on('error', onClose);
@@ -947,19 +996,19 @@ export class SftpBatches {
     return batch;
   }
 
-  private evictOldestCleanFinished(): void {
-    let oldestId: string | undefined;
-    let oldestTouched = Infinity;
-    for (const [id, batch] of this.batches) {
-      if (batch.controller || batch.discarding) continue;
-      if (batch.state === 'planned' || batch.state === 'running' || batch.state === 'cancelling') continue;
-      if (batch.items.some((item) => item.checkpoint.partial)) continue;
-      if (batch.touched < oldestTouched) {
-        oldestTouched = batch.touched;
-        oldestId = id;
-      }
-    }
-    if (oldestId !== undefined) this.batches.delete(oldestId);
+  private evictable(): Batch[] {
+    return [...this.batches.values()].filter(batch =>
+      batch.state === 'completed' && !batch.controller && !batch.discarding &&
+      !batch.items.some(item => item.checkpoint.partial || item.state === 'unknown'));
+  }
+
+  private capacityError(): AppError {
+    return new AppError('LIMIT_EXCEEDED', 'No completed, clean SFTP batch can be evicted.', {
+      details: { resource: 'sftp_batches' },
+      hint: this.config.toolset === 'full'
+        ? 'Review a known batch with sftp_batch_status before using sftp_batch_discard.'
+        : 'Use job_inspect(action="list", jobType="batch", activeOnly=false), review outstanding items and explicitly discard an unneeded batch.',
+    });
   }
 
   private prune() {

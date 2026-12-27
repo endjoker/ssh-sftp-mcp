@@ -44,12 +44,18 @@ const RETAIN_MS = 60 * 60 * 1_000;
 const RETAIN_COUNT = 128;
 
 export class TransferManager {
+  // Insertion order here is completion order, independent of job start times.
+  private readonly finishedAt = new Map<string, number>();
   private readonly slots: Semaphore;
   private readonly jobs = new Map<string, TransferJob>();
   private stopping = false;
 
   constructor(private readonly config: Config, private readonly logger: Logger) {
     this.slots = new Semaphore(config.maxActiveTransfers, 'transfers');
+  }
+
+  waitForSlot(signal: AbortSignal): Promise<void> {
+    return this.slots.waitForSlot(signal);
   }
 
   start(
@@ -133,7 +139,9 @@ export class TransferManager {
           requestSignal?.removeEventListener('abort', cancelRequest);
           // 终态不再停留在 cleaning，避免 completed (cleaning) 这种歧义显示。
           progress.phase = 'done';
-          job.endedAt = new Date().toISOString();
+          const endedAt = Date.now();
+          job.endedAt = new Date(endedAt).toISOString();
+          this.finishedAt.set(transferId, endedAt);
           release();
           notify();
           const fields = {
@@ -150,7 +158,10 @@ export class TransferManager {
     this.jobs.set(transferId, job);
     void job.completion.catch(() => undefined);
     this.logger.info('sftp.transfer.started', { connection: connectionId, transferId, direction });
-    return { status: this.snapshot(job), completion: job.completion };
+    return {
+      status: this.snapshot(job), completion: job.completion,
+      snapshot: () => this.snapshot(job), cancel: () => this.cancelJob(job),
+    };
   }
 
   status(transferId: string) {
@@ -158,9 +169,9 @@ export class TransferManager {
   }
 
   /** 事件驱动长轮询：阶段切换、进度发生显著变化或进入终态时唤醒；取消只解除监听。 */
-  async waitForUpdate(transferId: string, waitMs: number, signal?: AbortSignal): Promise<void> {
+  async statusAfterUpdate(transferId: string, waitMs: number, signal?: AbortSignal) {
     const job = this.get(transferId);
-    if (waitMs <= 0 || job.endedAt !== null || signal?.aborted) return;
+    if (waitMs <= 0 || job.endedAt !== null || signal?.aborted) return this.snapshot(job);
     const baseBytes = job.progress.measureBytes?.() || job.progress.bytesTransferred;
     const baseVerified = job.progress.bytesVerified;
     const basePhase = job.progress.phase;
@@ -196,6 +207,7 @@ export class TransferManager {
       timer.unref?.();
       check();
     });
+    return this.snapshot(job);
   }
 
   list(activeOnly = false, connectionId?: string) {
@@ -232,7 +244,10 @@ export class TransferManager {
   }
 
   cancel(transferId: string) {
-    const job = this.get(transferId);
+    return this.cancelJob(this.get(transferId));
+  }
+
+  private cancelJob(job: TransferJob) {
     // 发布请求一旦发出，不能保证撤销。在这一步等待明确结果或传输时限。
     if (job.state === 'running' && !['publishing', 'cleaning'].includes(job.progress.phase)) {
       job.state = 'cancelling';
@@ -268,10 +283,11 @@ export class TransferManager {
   }
 
   private prune() {
-    const finished = [...this.jobs.values()].filter((job) => job.endedAt !== null);
     const cutoff = Date.now() - RETAIN_MS;
-    for (const [index, job] of finished.entries()) {
-      if (index < finished.length - RETAIN_COUNT || Date.parse(job.endedAt!) < cutoff) this.jobs.delete(job.transferId);
+    for (const [id, endedAt] of this.finishedAt) {
+      if (this.finishedAt.size <= RETAIN_COUNT && endedAt >= cutoff) break;
+      this.finishedAt.delete(id);
+      this.jobs.delete(id);
     }
   }
 }
